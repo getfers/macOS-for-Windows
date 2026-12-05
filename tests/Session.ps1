@@ -154,6 +154,7 @@ foreach ($mode in 'graceful','forced') {
             !(@(Compare-Object $beforeBars @([ShellSnapshot]::Bars())).Count) -and
             !(@(Compare-Object $beforeDisplays @([ShellSnapshot]::Displays())).Count)
         } 'Taskbar visibility, work areas or recovery process lifetime differed after exit.'
+        if ($ws -ge 50000000) { throw "Summed working sets exceeded the 50 MB budget: $ws bytes." }
         "PASS $mode exit"
     } finally {
         if (!$ui.HasExited) {

@@ -83,9 +83,11 @@ To run the interactive regression check, close any running instance, leave the p
 
 Two 1920 × 1080 displays ran at 96 DPI, with the secondary display at negative X. Both taskbars disappeared and both work areas grew by 48 physical pixels. Taskbar visibility and both work rectangles matched the original snapshots after graceful exit and forced termination of the UI process. The Island expanded and collapsed in both sessions.
 
-The two processes used a combined private working set of 17.3 MiB. Their summed full working sets were 72.4–72.5 MiB, including shared pages. **The 50 MB total working-set target was exceeded on this machine.** Over two eight-second samples after startup, CPU time was 0.98–2.14% of one logical processor (about 0.06–0.13% of this 16-processor system).
+The UI requests a 38 MiB resident working-set limit and the recovery process requests 8 MiB. These limits apply throughout their lifetimes. Windows can page out cold code and data. A system policy may decline the request. The session test checks the observed sum against 50,000,000 bytes. [Windows working-set limits](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex)
 
-On the 165 Hz primary display, a DXGI Desktop Duplication probe compared the Island's pixel rectangle across four open/close transitions. It observed 65–66 distinct images per transition, with median intervals of 6.06–6.27 ms. This measures visible updates on that display. Mixed physical DPI and live hot-plug remain hardware verification items.
+The two processes used **44.9 MiB total resident working set** in both samples, including shared pages. Their combined private working sets were 10.7–11.2 MiB. Private committed memory was higher, 60.7–65.2 MiB. The resident limit applies to physical process working sets and excludes GPU allocations and DWM. Over two eight-second samples after startup, CPU time was 2.34–3.71% of one logical processor (about 0.15–0.23% of this 16-processor system).
+
+On the 165 Hz primary display, a DXGI Desktop Duplication probe compared the Island's pixel rectangle across four open/close transitions. It observed 64–68 distinct images per transition, with median intervals of 6.02–6.19 ms. This measures visible updates on that display. Mixed physical DPI and live hot-plug remain hardware verification items.
 
 ## Source layout
 

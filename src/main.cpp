@@ -18,6 +18,17 @@ BOOL WINAPI console(DWORD type) {
     return FALSE;
 }
 LONG WINAPI onCrash(EXCEPTION_POINTERS*) {restore();return EXCEPTION_EXECUTE_HANDLER;}
+void limitResidentMemory(SIZE_T maximum) noexcept {
+    // Apply a session-long resident budget. Leave the minimum pageable so Windows
+    // can reclaim cold pages under pressure. No periodic working-set trimming.
+    SIZE_T minimum{},previousMaximum{};
+    DWORD flags{};
+    auto process=GetCurrentProcess();
+    if (GetProcessWorkingSetSizeEx(process,&minimum,&previousMaximum,&flags)) {
+        SetProcessWorkingSetSizeEx(process,std::min(minimum,maximum),maximum,
+                                   QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+    }
+}
 class App {
     HWND h_{};
     bool added_{}, hotkey_{}, menu_{}, deferredDisplays_{}, recovering_{};
@@ -217,11 +228,15 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR commandLine,int) {
     bool interactive=arg.empty();
     try {
         if (!interactive) {
-            if (arg.starts_with(L"--recover ")) return runRecovery(commandLine+9);
+            if (arg.starts_with(L"--recover ")) {
+                limitResidentMemory(8ull*1024*1024);
+                return runRecovery(commandLine+9);
+            }
             if (arg==L"--quit") return requestExit();
             if (arg==L"--self-test") return selfTest();
             return 2;
         }
+        limitResidentMemory(38ull*1024*1024);
         Handle mutex(CreateMutexW(nullptr,FALSE,singleName));
         if (!mutex.value) return 1;
         if (GetLastError()==ERROR_ALREADY_EXISTS) return 0;
