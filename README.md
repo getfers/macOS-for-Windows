@@ -24,13 +24,14 @@ For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup crea
 | Press Enter or click a result | Launch that app |
 | Click the input indicator or music note in the Dock | Cycle the focused window's input layout or open the volume mixer |
 | Click the date in the Dock | Open the notification panel and launch Windows Notification Center |
-| Move the pointer into the top-centre 250 × 8 px zone | Slide the Island into view. Leaving it starts a 500 ms hide delay |
+| Hover over the compact Island | Expand the music card. Move away to return to the compact capsule |
+| Click the Island | Keep the card open or return it to its compact shape |
 | Click the caret in the Dock | See available application windows and the Exit command |
 | Click − or + | Change the default multimedia output volume by five percentage points |
 
 The Dock groups windows by executable path. Dots identify groups with open windows. Foreground fullscreen windows hide overlays on the primary display. A player must publish a Windows system media session to provide metadata, artwork or transport controls.
 
-The launcher is anchored 14 DIPs above the Dock on the primary monitor. The mixer displays master volume, the default output device and sound sessions on that device. Click the output row for Windows sound settings or scroll to reach more sessions. Interface labels are displayed in Russian. Windows and installed apps supply app names, audio device names and track metadata in their own languages.
+The launcher is anchored 14 physical pixels above the Dock on the primary monitor. It shows six columns and four rows on displays with room for them. The list combines AppsFolder and shortcuts in the user and common Start Menu folders. Dock and launcher images come from Windows and the installed applications. The mixer displays master volume, the default output device and sound sessions on that device. Click the output row for Windows sound settings or scroll to reach more sessions. Interface labels are displayed in Russian. Windows and installed apps supply app names, audio device names and track metadata in their own languages.
 
 ## Configuration
 
@@ -80,7 +81,7 @@ The native self-test checks signed monitor coordinates, work-area remapping, DPI
 
 On an interactive Windows 11 desktop, verify mixed-DPI displays, a display disconnect, fullscreen enter/leave, pin/drop/reload and supported media-player controls. Compare all monitors' taskbar visibility and work areas before launch and after both graceful and forced UI-process exit. A hosted build cannot establish physical refresh cadence, the visual result of acrylic or a working-set ceiling on another GPU.
 
-To run the interactive regression check, close any running instance, leave the pointer away from the top edge, and run the following command. The script starts two short sessions on your current desktop. It checks the number of Docks, verifies the Island starts hidden, slides in and observes its hide delay, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases.
+To run the interactive regression check, close any running instance, leave the pointer away from the Island, and run the following command. The script starts two short sessions on your current desktop. It checks launcher placement and the Island's compact, hover and click states, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases.
 
 ```powershell
 ./tests/Session.ps1 -Executable ./build/Release/macOS-for-Windows.exe

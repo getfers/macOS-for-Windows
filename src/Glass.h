@@ -1,6 +1,6 @@
 #pragma once
 #include "Renderer.h"
 
-void applyAcrylic(HWND);
-void clipGlass(HWND,int left,int top,int width,int height,int radius,int cropTop=0);
-void paintGlass(Renderer&,float width,float height,float radius,float opacity);
+void applyAcrylic(HWND,DWORD tint=0x1E282A30);
+void clipGlass(HWND,int left,int top,int width,int height,int radius);
+void paintGlass(Renderer&,float width,float height,float radius);

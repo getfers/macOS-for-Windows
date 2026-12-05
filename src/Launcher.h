@@ -16,7 +16,7 @@ class Launcher {
     size_t page_{};
     float width_{}, height_{};
     int columns_{}, rows_{};
-    static constexpr float gridTop_=92, rowHeight_=78;
+    static constexpr float gridTop_=70, rowHeight_=86;
     bool closing_{};
     void enumerate();
     void draw();

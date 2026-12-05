@@ -113,23 +113,33 @@ void Renderer::prune(const std::vector<Entry>& entries) {
     std::erase_if(icons_,[&](const auto& pair){return std::none_of(entries.begin(),entries.end(),
                   [&](auto& e){return pair.first == iconKey(e);});});
 }
+namespace {
+HICON originalShellIcon(LPCWSTR item,UINT flags,int size) {
+    SHFILEINFOW info{};
+    if(SHGetFileInfoW(item,0,&info,sizeof(info),flags|SHGFI_SYSICONINDEX)) {
+        ComPtr<IImageList> images;
+        if(SUCCEEDED(SHGetImageList(size,IID_PPV_ARGS(&images)))) {
+            HICON icon{};
+            if(SUCCEEDED(images->GetIcon(info.iIcon,ILD_TRANSPARENT,&icon))) return icon;
+        }
+    }
+    if(SHGetFileInfoW(item,0,&info,sizeof(info),flags|SHGFI_ICON|SHGFI_LARGEICON))
+        return info.hIcon;
+    return nullptr;
+}
+}
 void Renderer::icon(const Entry& e,D2D1_RECT_F dest) {
     auto [it,inserted] = icons_.try_emplace(iconKey(e));
     if (inserted) {
         HICON h{};
-        SHFILEINFOW info{};
         if (!e.windows.empty()) {
             DWORD_PTR result{};
             if (SendMessageTimeoutW(e.windows.front(),WM_GETICON,ICON_BIG,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,35,&result) && result)
                 h = CopyIcon(reinterpret_cast<HICON>(result));
         }
+        if (!h && !e.file.empty()) h=originalShellIcon(e.file.c_str(),0,SHIL_EXTRALARGE);
         if (!h && !e.file.empty()) PrivateExtractIconsW(e.file.c_str(),0,96,96,&h,nullptr,1,0);
-        if (!h && !e.file.empty() && SHGetFileInfoW(e.file.c_str(),0,&info,sizeof(info),SHGFI_SYSICONINDEX)) {
-            ComPtr<IImageList> images;
-            if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE,IID_PPV_ARGS(&images))))
-                images->GetIcon(info.iIcon,ILD_TRANSPARENT,&h);
-        }
-        if (!h) h = CopyIcon(LoadIconW(nullptr,IDI_APPLICATION));
+        if (!h) return;
         ComPtr<IWICBitmap> bits;
         auto hr = wic_->CreateBitmapFromHICON(h,&bits);
         if (h) DestroyIcon(h);
@@ -149,23 +159,16 @@ void Renderer::shellIcon(const std::wstring& path,D2D1_RECT_F bounds) {
     auto [it,inserted]=shellIcons_.try_emplace(path);
     if(inserted) {
         PIDLIST_ABSOLUTE pidl{};
-        SHFILEINFOW info{};
+        HICON icon{};
         if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))) {
-              auto id=reinterpret_cast<LPCWSTR>(pidl);
-              if(SHGetFileInfoW(id,0,&info,sizeof(info),SHGFI_PIDL|SHGFI_SYSICONINDEX)) {
-                  ComPtr<IImageList> images;
-                  if(SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE,IID_PPV_ARGS(&images))))
-                      images->GetIcon(info.iIcon,ILD_TRANSPARENT,&info.hIcon);
-              }
-              if(!info.hIcon) SHGetFileInfoW(id,0,&info,sizeof(info),SHGFI_PIDL|SHGFI_ICON|SHGFI_LARGEICON);
+            icon=originalShellIcon(reinterpret_cast<LPCWSTR>(pidl),SHGFI_PIDL,SHIL_JUMBO);
             CoTaskMemFree(pidl);
         }
-        bool owned=info.hIcon!=nullptr;
-        if(!owned) info.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
+        if(!icon) return;
         ComPtr<IWICBitmap> bits;
-        auto hr=wic_->CreateBitmapFromHICON(info.hIcon,&bits);
-        if(owned) DestroyIcon(info.hIcon);
-        if(SUCCEEDED(hr)) it->second=bitmap(bits.Get(),96);
+        auto hr=wic_->CreateBitmapFromHICON(icon,&bits);
+        DestroyIcon(icon);
+        if(SUCCEEDED(hr)) it->second=bitmap(bits.Get(),128);
     }
     if(it->second) dc->DrawBitmap(it->second.Get(),bounds,1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
 }

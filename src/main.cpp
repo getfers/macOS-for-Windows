@@ -212,11 +212,6 @@ class App {
                 updateWeather();
             }
             return 0;
-        case WM_INPUT: {
-            POINT cursor{};
-            if(GetCursorPos(&cursor)) for(auto& o:overlays_) o->pointer(cursor);
-            return DefWindowProcW(h_,msg,w,l);
-        }
         case WM_COMMAND:
             if(LOWORD(w)==openTray) {
                 for(auto& o:overlays_) if(o->trayPanel()) {anchorPopup(*o);o->showTray(entries_);}
@@ -326,8 +321,6 @@ public:
         launcher_=std::make_unique<Launcher>(*gpu_,h_);
         animator_=std::make_unique<WindowAnimator>(h_);
         media_=std::make_unique<Media>(h_);
-        RAWINPUTDEVICE mouse{1,2,RIDEV_INPUTSINK,h_};
-        require(RegisterRawInputDevices(&mouse,1,sizeof(mouse)));
         tracker_.start(h_);
         windows();screens(true);tray();clock();
         SetTimer(h_,7,15*60*1000,nullptr);

@@ -17,8 +17,8 @@ class Overlay {
     Actions actions_;
     Monitor monitor_;
     OverlayKind kind_;
-    bool inside_{}, fullscreen_{}, islandOpen_{}, islandWaiting_{};
-    float islandOffset_{1}, islandFrom_{};
+    bool inside_{}, islandOpen_{}, islandPinned_{};
+    float islandExpansion_{}, islandFrom_{};
     std::chrono::steady_clock::time_point islandEpoch_;
     HWND hwnd_{};
     ComPtr<IDCompositionTarget> target_;
@@ -35,6 +35,8 @@ class Overlay {
     int weatherCode_{};
     std::optional<RECT> anchor_;
     std::wstring time_;
+    std::wstring date_;
+    std::wstring power_;
     std::wstring status_;
     HWND foreground_{};
     bool dragging_{};
@@ -59,7 +61,7 @@ class Overlay {
     void region();
     void dock();
     void islandContent();
-    void slideIsland(bool open);
+    void expandIsland(bool open);
     void islandFrame();
     void hover(float x);
     int index(float x) const;
@@ -84,7 +86,6 @@ public:
     void showVolume();
     void showNotifications();
     void showTray(const std::vector<Entry>&);
-    void pointer(POINT);
     void setWeather(std::optional<int>,int);
     void anchor(const RECT& bounds) { anchor_=bounds; }
 };

@@ -1,6 +1,7 @@
 #include "Launcher.h"
 #include "Glass.h"
 #include <shobjidl.h>
+#include <set>
 
 namespace {
 auto rect(float l,float t,float r,float b) {return D2D1::RectF(l,t,r,b);}
@@ -23,6 +24,28 @@ void Launcher::enumerate() {
         if (SUCCEEDED(hr) && SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING,&path)))
             items_.push_back({name,path});
         CoTaskMemFree(name);CoTaskMemFree(path);
+    }
+    // AppsFolder aggregates packaged and classic apps. Add Start shortcuts that
+    // Shell hasn't indexed in AppsFolder, such as a newly installed user shortcut.
+    std::set<std::wstring> known;
+    for(const auto& item:items_) known.insert(fold(item.name));
+    for(const auto* folderId:{&FOLDERID_Programs,&FOLDERID_CommonPrograms}) {
+        PWSTR path{};
+        if(FAILED(SHGetKnownFolderPath(*folderId,KF_FLAG_DONT_VERIFY,nullptr,&path))) continue;
+        std::error_code error;
+        fs::recursive_directory_iterator file(path,fs::directory_options::skip_permission_denied,error),end;
+        CoTaskMemFree(path);
+        while(file!=end && !error) {
+            const auto shortcut=file->path();
+            if((samePath(shortcut.extension(),L".lnk") || samePath(shortcut.extension(),L".url")) &&
+                file->is_regular_file(error)) {
+                SHFILEINFOW shell{};
+                auto name=SHGetFileInfoW(shortcut.c_str(),0,&shell,sizeof(shell),SHGFI_DISPLAYNAME)?
+                          std::wstring(shell.szDisplayName):shortcut.stem().wstring();
+                if(known.insert(fold(name)).second) items_.push_back({std::move(name),shortcut.wstring()});
+            }
+            if(!error) file.increment(error);
+        }
     }
     std::stable_sort(items_.begin(),items_.end(),[](const auto& a,const auto& b){
         return CompareStringOrdinal(a.name.c_str(),-1,b.name.c_str(),-1,TRUE)==CSTR_LESS_THAN;
@@ -47,11 +70,11 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
     closing_=false;KillTimer(window_,1);
     enumerate();query_.clear();page_=0;monitor_=monitor;
     const auto& b=monitor.bounds;
-    const int bottom=dockTop-px(14,monitor.dpi);
+    const int bottom=dockTop-14;
     width_=std::min(760.f,(b.right-b.left)*96.f/monitor.dpi-24);
-    height_=std::min(540.f,(bottom-b.top)*96.f/monitor.dpi-12);
-    columns_=std::max(1,int((width_-32)/102));
-    rows_=std::max(1,int((height_-gridTop_-28)/rowHeight_));
+    height_=std::min(455.f,(bottom-b.top)*96.f/monitor.dpi-12);
+    columns_=std::clamp(int((width_-32)/90),1,6);
+    rows_=std::clamp(int((height_-gridTop_-28)/rowHeight_),1,4);
     int w=px(width_,monitor.dpi),h=px(height_,monitor.dpi);
     require(SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,bottom-h,w,h,SWP_NOACTIVATE));
     clipGlass(window_,0,0,w,h,px(23,monitor.dpi));
@@ -69,20 +92,26 @@ void Launcher::draw() {
     if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
     panel_=renderer_.layer(px(width_,monitor_.dpi),px(height_,monitor_.dpi),monitor_.dpi,[&]{
         auto ink=D2D1::ColorF(.94f,.97f,1);
-        paintGlass(renderer_,width_,height_,23,.35f);
-        renderer_.rounded(rect(17,16,width_-17,53),12,D2D1::ColorF(.02f,.03f,.05f,.53f));
-        renderer_.text(L"⌕",rect(28,16,50,53),18,ink);
-        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(51,16,width_-29,53),15,ink);
-        renderer_.text(query_.empty()?L"Все приложения":L"Результаты поиска",rect(20,59,width_-20,84),14,ink,true);
+        paintGlass(renderer_,width_,height_,23);
+        renderer_.rounded(rect(28,19,width_-28,49),14,D2D1::ColorF(1,1,1,.10f));
+        renderer_.text(L"⌕",rect(40,19,62,49),18,ink);
+        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(68,19,width_-42,49),14,ink);
         const float cell=(width_-32)/columns_;
         for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
             const auto& app=items_[visible_[page_*capacity+n]];
             float left=16+float(n%columns_)*cell,top=gridTop_+float(n/columns_)*rowHeight_;
             float middle=left+cell/2;
-            renderer_.rounded(rect(middle-28,top,middle+28,top+56),15,D2D1::ColorF(1,1,1,.08f));
             renderer_.shellIcon(app.path,rect(middle-24,top+3,middle+24,top+51));
-            auto label=app.name.size()>16 ? app.name.substr(0,15)+L"…" : app.name;
-            renderer_.text(label,rect(left+5,top+49,left+cell-3,top+71),12,ink);
+            auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
+            if(cutoff!=std::wstring::npos) {
+                renderer_.text(app.name.substr(0,cutoff),rect(left+5,top+51,left+cell-3,top+65),12,ink);
+                auto line=app.name.substr(cutoff+1);
+                if(line.size()>18) line=line.substr(0,17)+L"…";
+                renderer_.text(line,rect(left+5,top+65,left+cell-3,top+79),12,ink);
+            } else {
+                auto label=app.name.size()>18?app.name.substr(0,17)+L"…":app.name;
+                renderer_.text(label,rect(left+5,top+51,left+cell-3,top+70),12,ink);
+            }
         }
         if(visible_.empty()) renderer_.text(L"Приложения не найдены",rect(25,92,width_-25,141),16,ink);
         if(visible_.size()>capacity) {

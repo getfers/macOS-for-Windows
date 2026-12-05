@@ -135,27 +135,15 @@ public static class ShellSnapshot {
             IntPtr h=IntPtr.Zero;
             while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
                 if(MonitorFromWindow(h,2)==monitor && GetWindowRect(h,out dock))
-                    return dock.T-launcher.B==(int)Math.Round(GetDpiForWindow(hwnd)*14.0/96,MidpointRounding.AwayFromZero);
+                    return dock.T-launcher.B==14;
             }
             return false;
         } finally { DeleteObject(region); SetThreadDpiAwarenessContext(old); }
     }
-    [StructLayout(LayoutKind.Sequential)] public struct Point {public int X,Y;}
-    [DllImport("user32")] public static extern bool GetCursorPos(out Point point);
-    [DllImport("user32")] public static extern bool SetCursorPos(int x,int y);
-    [DllImport("user32")] static extern IntPtr MonitorFromPoint(Point point,uint flags);
     public static bool Visible(IntPtr h) {return IsWindowVisible(h);}
-    public static void MovePointer(IntPtr island,bool edge) {
-        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
-        try {
-            var m=new MonitorInfo();m.Size=Marshal.SizeOf(typeof(MonitorInfo));
-            if(!GetMonitorInfoW(MonitorFromPoint(new Point(),1),ref m)) throw new Exception("Primary monitor not found");
-            SetCursorPos(m.Bounds.L+(m.Bounds.R-m.Bounds.L)/2,edge?m.Bounds.T+2:m.Bounds.T+240);
-            var host=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"macOS-for-Windows.Session.1",null);
-            if(host==IntPtr.Zero || !PostMessageW(host,0x00ff,UIntPtr.Zero,IntPtr.Zero))
-                throw new Exception("Could not notify the host of pointer movement");
-        } finally { SetThreadDpiAwarenessContext(old); }
-    }
+    public static void MoveOverIsland(IntPtr h) {PostMessageW(h,0x0200,UIntPtr.Zero,new IntPtr((10<<16)|50));}
+    public static void LeaveIsland(IntPtr h) {PostMessageW(h,0x02a3,UIntPtr.Zero,IntPtr.Zero);}
+    public static void ClickIsland(IntPtr h) {PostMessageW(h,0x0202,UIntPtr.Zero,new IntPtr((10<<16)|50));}
 }
 '@
 function Wait-Until([scriptblock]$Condition, [string]$Failure) {
@@ -209,17 +197,17 @@ foreach ($mode in 'graceful','forced') {
         [ShellSnapshot]::PressWin()
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Win did not dismiss the launcher.'
         $island = [ShellSnapshot]::Island($ui.Id)
-        $cursor = New-Object ShellSnapshot+Point
-        $null = [ShellSnapshot]::GetCursorPos([ref]$cursor)
-        try {
-            if ([ShellSnapshot]::Visible($island)) {throw 'Island was visible at startup.'}
-            [ShellSnapshot]::MovePointer($island,$true)
-            Wait-Until { [ShellSnapshot]::Visible($island) -and [ShellSnapshot]::InputWidth($island) -gt 100 } 'Island did not slide in.'
-            [ShellSnapshot]::MovePointer($island,$false)
-            Start-Sleep -Milliseconds 250
-            if (![ShellSnapshot]::Visible($island)) {throw 'Island did not honor the hide delay.'}
-            Wait-Until { ![ShellSnapshot]::Visible($island) } 'Island did not slide away.'
-        } finally { $null = [ShellSnapshot]::SetCursorPos($cursor.X,$cursor.Y) }
+        if (![ShellSnapshot]::Visible($island)) {throw 'Compact Island did not appear at startup.'}
+        $compact = [ShellSnapshot]::InputWidth($island)
+        if ($compact -lt 100) {throw 'Compact Island has no input region.'}
+        [ShellSnapshot]::MoveOverIsland($island)
+        Wait-Until { [ShellSnapshot]::InputWidth($island) -ge 1.8*$compact } 'Hover did not expand the Island.'
+        [ShellSnapshot]::LeaveIsland($island)
+        Wait-Until { [ShellSnapshot]::InputWidth($island) -eq $compact } 'Island did not return to its compact shape.'
+        [ShellSnapshot]::ClickIsland($island)
+        Wait-Until { [ShellSnapshot]::InputWidth($island) -ge 1.8*$compact } 'Click did not expand the Island.'
+        [ShellSnapshot]::ClickIsland($island)
+        Wait-Until { [ShellSnapshot]::InputWidth($island) -eq $compact } 'Second click did not collapse the Island.'
         Start-Sleep -Seconds 4
         $cpuBefore = @($session | ForEach-Object { $_.Refresh(); $_.TotalProcessorTime.TotalMilliseconds })
         $interval = [Diagnostics.Stopwatch]::StartNew()
