@@ -1,4 +1,4 @@
-# Run in the interactive desktop session you want to test.
+﻿# Run in the interactive desktop session you want to test.
 param([Parameter(Mandatory)][string]$Executable)
 $ErrorActionPreference = 'Stop'
 $binary = (Resolve-Path -LiteralPath $Executable).Path
@@ -41,14 +41,12 @@ public static class ShellSnapshot {
         return SHAppBarMessage(4,ref data).ToUInt64();
     }
     public static void RevealBars() {
-        foreach(string cls in new[]{"Shell_TrayWnd","Shell_SecondaryTrayWnd"}) {
-            IntPtr h=IntPtr.Zero;
-            while((h=FindWindowExW(IntPtr.Zero,h,cls,null))!=IntPtr.Zero) ShowWindow(h,8);
-        }
+        var h=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"Shell_TrayWnd",null);
+        if(h!=IntPtr.Zero) ShowWindow(h,8);
     }
     public static void ClickDockLauncher(int pid) {
         IntPtr h=IntPtr.Zero;
-        while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Dock"))!=IntPtr.Zero) {
+        while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
             int owner; GetWindowThreadProcessId(h,out owner);
             if(owner==pid && IsWindowVisible(h)) {
                 if(PostMessageW(h,0x0202,UIntPtr.Zero,new IntPtr((22<<16)|25))) return;
@@ -62,8 +60,12 @@ public static class ShellSnapshot {
     }
     public static void CloseLauncher(IntPtr h) {PostMessageW(h,0x0100,(UIntPtr)27,IntPtr.Zero);}
     [DllImport("user32")] static extern int GetWindowRgn(IntPtr hwnd,IntPtr region);
+    [DllImport("user32")] static extern bool GetWindowRect(IntPtr hwnd,out Rect bounds);
+    [DllImport("user32")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr hwnd,uint flags);
     [DllImport("gdi32")] static extern IntPtr CreateRectRgn(int x,int y,int r,int b);
     [DllImport("gdi32")] static extern int GetRgnBox(IntPtr region,out Rect bounds);
+    [DllImport("gdi32")] static extern bool PtInRegion(IntPtr region,int x,int y);
     [DllImport("gdi32")] static extern bool DeleteObject(IntPtr handle);
     [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpi);
     [DllImport("shcore")] static extern int GetDpiForMonitor(IntPtr m,int type,out uint x,out uint y);
@@ -85,7 +87,7 @@ public static class ShellSnapshot {
                 var info=new MonitorInfo(); info.Size=Marshal.SizeOf(typeof(MonitorInfo));
                 if (!GetMonitorInfoW(m,ref info)) return false;
                 uint x,y; GetDpiForMonitor(m,0,out x,out y);
-                rows.Add(String.Format("{0} bounds={1} work={2} dpi={3}",info.Name,info.Bounds,info.Work,x));
+                rows.Add(String.Format("{0} bounds={1} work={2} dpi={3} primary={4}",info.Name,info.Bounds,info.Work,x,info.Flags&1));
                 return true;
             },IntPtr.Zero)) throw new Exception("Monitor enumeration failed");
             rows.Sort(); return rows.ToArray();
@@ -109,7 +111,7 @@ public static class ShellSnapshot {
     }
     public static IntPtr Island(int pid) {
         IntPtr h=IntPtr.Zero;
-        while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Dynamic Island"))!=IntPtr.Zero) {
+        while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Динамический остров"))!=IntPtr.Zero) {
             int owner; GetWindowThreadProcessId(h,out owner); if(owner==pid) return h;
         }
         return IntPtr.Zero;
@@ -122,9 +124,37 @@ public static class ShellSnapshot {
             return box.R-box.L;
         } finally { DeleteObject(region); }
     }
-    public static void ClickHeader(IntPtr hwnd) {
-        if(!PostMessageW(hwnd,0x0202,UIntPtr.Zero,new IntPtr((10<<16)|100)))
-            throw new Exception("Could not send header click");
+    public static bool LauncherAboveDock(IntPtr hwnd) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        var region=CreateRectRgn(0,0,0,0);
+        try {
+            Rect launcher, dock;
+            if(!GetWindowRect(hwnd,out launcher) || GetWindowRgn(hwnd,region)==0 ||
+               PtInRegion(region,1,1) || !PtInRegion(region,(launcher.R-launcher.L)/2,4)) return false;
+            var monitor=MonitorFromWindow(hwnd,2);
+            IntPtr h=IntPtr.Zero;
+            while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
+                if(MonitorFromWindow(h,2)==monitor && GetWindowRect(h,out dock))
+                    return dock.T-launcher.B==(int)Math.Round(GetDpiForWindow(hwnd)*14.0/96,MidpointRounding.AwayFromZero);
+            }
+            return false;
+        } finally { DeleteObject(region); SetThreadDpiAwarenessContext(old); }
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct Point {public int X,Y;}
+    [DllImport("user32")] public static extern bool GetCursorPos(out Point point);
+    [DllImport("user32")] public static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32")] static extern IntPtr MonitorFromPoint(Point point,uint flags);
+    public static bool Visible(IntPtr h) {return IsWindowVisible(h);}
+    public static void MovePointer(IntPtr island,bool edge) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            var m=new MonitorInfo();m.Size=Marshal.SizeOf(typeof(MonitorInfo));
+            if(!GetMonitorInfoW(MonitorFromPoint(new Point(),1),ref m)) throw new Exception("Primary monitor not found");
+            SetCursorPos(m.Bounds.L+(m.Bounds.R-m.Bounds.L)/2,edge?m.Bounds.T+2:m.Bounds.T+240);
+            var host=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"macOS-for-Windows.Session.1",null);
+            if(host==IntPtr.Zero || !PostMessageW(host,0x00ff,UIntPtr.Zero,IntPtr.Zero))
+                throw new Exception("Could not notify the host of pointer movement");
+        } finally { SetThreadDpiAwarenessContext(old); }
     }
 }
 '@
@@ -147,24 +177,31 @@ foreach ($mode in 'graceful','forced') {
     try {
         Wait-Until {
             if ($ui.HasExited) { throw "UI exited during startup ($($ui.ExitCode))." }
-            ([ShellSnapshot]::Widgets($ui.Id,'Dock') -eq $beforeDisplays.Count) -and
-            ([ShellSnapshot]::Widgets($ui.Id,'Menu Bar') -eq $beforeDisplays.Count) -and
-            ([ShellSnapshot]::Widgets($ui.Id,'Desktop Widget') -eq 3*$beforeDisplays.Count) -and
-            ([ShellSnapshot]::Widgets($ui.Id,'Dynamic Island') -eq $beforeDisplays.Count) -and
-            !(@([ShellSnapshot]::Bars()) -match ' True$')
+            ([ShellSnapshot]::Widgets($ui.Id,'Панель приложений') -eq 1) -and
+            ([ShellSnapshot]::Widgets($ui.Id,'Строка меню') -eq 0) -and
+            ([ShellSnapshot]::Widgets($ui.Id,'Виджет') -eq 0) -and
+            ([ShellSnapshot]::Widgets($ui.Id,'Динамический остров') -eq 1) -and
+            !(@([ShellSnapshot]::Bars()) -match '^Shell_TrayWnd .* True$')
         } 'Widgets or taskbar recovery did not become ready.'
         $session = @(Get-Process -Name 'macOS-for-Windows' | Where-Object SessionId -eq $ui.SessionId)
         if ($session.Count -ne 2) { throw 'Expected a UI and one recovery process.' }
         $full = @([ShellSnapshot]::Displays())
         $full
-        if (@($full | Where-Object { $_ -notmatch 'bounds=([^ ]+) work=\1 ' }).Count) {
-            throw 'A monitor did not have a full work area.'
+        if (!($full -match 'bounds=([^ ]+) work=\1 .*primary=1$')) {throw 'Primary work area is not full.'}
+        $secondaryBefore = @($beforeDisplays -match 'primary=0$') + @($beforeBars -match '^Shell_SecondaryTrayWnd ')
+        $secondaryNow = @($full -match 'primary=0$') + @([ShellSnapshot]::Bars() -match '^Shell_SecondaryTrayWnd ')
+        if ($secondaryBefore.Count -ne $secondaryNow.Count -or
+            ($secondaryBefore.Count -and @(Compare-Object $secondaryBefore $secondaryNow).Count)) {
+            throw 'Secondary monitor work area or taskbar was changed.'
         }
-        if (!([ShellSnapshot]::TaskbarState() -band 1)) {throw 'Explorer did not enter autohide.'}
+        if ([ShellSnapshot]::TaskbarState() -ne $beforeState) { throw 'Global Explorer autohide changed.' }
         [ShellSnapshot]::RevealBars()
-        Wait-Until { !(@([ShellSnapshot]::Bars()) -match ' True$') } 'Explorer reveal was not suppressed.'
+        Wait-Until { !(@([ShellSnapshot]::Bars()) -match '^Shell_TrayWnd .* True$') } 'Explorer reveal was not suppressed.'
         [ShellSnapshot]::ClickDockLauncher($ui.Id)
         Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Dock did not open the launcher.'
+        if (![ShellSnapshot]::LauncherAboveDock([ShellSnapshot]::Launcher())) {
+            throw 'Launcher gap or rounded clipping differs from the intended geometry.'
+        }
         [ShellSnapshot]::CloseLauncher([ShellSnapshot]::Launcher())
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Escape did not dismiss the launcher.'
         [ShellSnapshot]::PressWin()
@@ -172,12 +209,17 @@ foreach ($mode in 'graceful','forced') {
         [ShellSnapshot]::PressWin()
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Win did not dismiss the launcher.'
         $island = [ShellSnapshot]::Island($ui.Id)
-        $compact = [ShellSnapshot]::InputWidth($island)
-        if ($compact -le 0) { throw 'Island has no input region.' }
-        [ShellSnapshot]::ClickHeader($island)
-        Wait-Until { [ShellSnapshot]::InputWidth($island) -gt $compact } 'Island did not expand.'
-        [ShellSnapshot]::ClickHeader($island)
-        Wait-Until { [ShellSnapshot]::InputWidth($island) -eq $compact } 'Island did not collapse.'
+        $cursor = New-Object ShellSnapshot+Point
+        $null = [ShellSnapshot]::GetCursorPos([ref]$cursor)
+        try {
+            if ([ShellSnapshot]::Visible($island)) {throw 'Island was visible at startup.'}
+            [ShellSnapshot]::MovePointer($island,$true)
+            Wait-Until { [ShellSnapshot]::Visible($island) -and [ShellSnapshot]::InputWidth($island) -gt 100 } 'Island did not slide in.'
+            [ShellSnapshot]::MovePointer($island,$false)
+            Start-Sleep -Milliseconds 250
+            if (![ShellSnapshot]::Visible($island)) {throw 'Island did not honor the hide delay.'}
+            Wait-Until { ![ShellSnapshot]::Visible($island) } 'Island did not slide away.'
+        } finally { $null = [ShellSnapshot]::SetCursorPos($cursor.X,$cursor.Y) }
         Start-Sleep -Seconds 4
         $cpuBefore = @($session | ForEach-Object { $_.Refresh(); $_.TotalProcessorTime.TotalMilliseconds })
         $interval = [Diagnostics.Stopwatch]::StartNew()

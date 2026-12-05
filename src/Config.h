@@ -1,8 +1,9 @@
 #pragma once
 #include "Base.h"
+#include "Weather.h"
 struct Config {
     std::vector<fs::path> pins;
-    std::map<std::wstring,POINT> widgetPositions;
+    std::optional<WeatherLocation> weather;
     static fs::path directory();
     static Config load();
     void save() const;

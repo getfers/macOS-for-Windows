@@ -10,6 +10,8 @@
 namespace {
 std::atomic<HANDLE> restoreEvent{};
 std::atomic<HWND> mainWindow{};
+constexpr ULONG_PTR replayMarker=0x4c41554e;
+constexpr UINT weatherReady=WM_APP+20;
 // A bare Win key opens the launcher. Forward the deferred Win down before
 // a shortcut key so Explorer still handles combinations such as Win+E.
 LRESULT CALLBACK startKey(int code,WPARAM event,LPARAM data) {
@@ -17,7 +19,6 @@ LRESULT CALLBACK startKey(int code,WPARAM event,LPARAM data) {
     static bool forwarded{};
     if(code!=HC_ACTION) return CallNextHookEx(nullptr,code,event,data);
     const auto& key=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
-    constexpr ULONG_PTR replayMarker=0x4c41554e;
     if((key.flags & LLKHF_INJECTED) && key.dwExtraInfo==replayMarker)
         return CallNextHookEx(nullptr,code,event,data);
     bool down=(key.flags & LLKHF_UP)==0;
@@ -85,6 +86,32 @@ class App {
     std::unique_ptr<Media> media_;
     WindowTracker tracker_;
     TaskbarController guard_;
+    std::jthread weatherWorker_;
+    UINT weatherRequest_{};
+    std::optional<WeatherReading> weather_;
+
+    void refreshWeather() {
+        if(!config_.weather) return;
+        const auto request=++weatherRequest_;
+        weatherWorker_=std::jthread([host=h_,request,location=*config_.weather](std::stop_token stop){
+            try {
+                auto result=currentWeather(location);
+                if(result && !stop.stop_requested())
+                    PostMessageW(host,weatherReady,request,MAKELPARAM(result->degrees+120,result->code));
+            } catch (...) {}
+        });
+    }
+    void updateWeather() {
+        for(auto& o:overlays_) if(o->isDock())
+            o->setWeather(weather_?std::optional<int>(weather_->degrees):std::nullopt,weather_?weather_->code:0);
+    }
+    void anchorPopup(Overlay& popup) {
+        for(const auto& dock:overlays_) if(dock->isDock()) {
+            RECT bounds{};
+            if(GetWindowRect(dock->window(),&bounds)) popup.anchor(bounds);
+            return;
+        }
+    }
 
     void tray() {
         NOTIFYICONDATAW ni{sizeof(ni)}; ni.hWnd=h_; ni.uID=1;
@@ -96,9 +123,9 @@ class App {
     void trayMenu() {
         POINT p{};GetCursorPos(&p);
         HMENU menu=CreatePopupMenu();if (!menu) return;
-        AppendMenuW(menu,MF_STRING,openConfig,L"Open configuration folder");
-        AppendMenuW(menu,MF_STRING,reloadConfig,L"Reload configuration");
-        AppendMenuW(menu,MF_STRING,exitApp,L"Exit");
+        AppendMenuW(menu,MF_STRING,openConfig,L"Открыть папку настроек");
+        AppendMenuW(menu,MF_STRING,reloadConfig,L"Перечитать настройки");
+        AppendMenuW(menu,MF_STRING,exitApp,L"Выход");
         SetForegroundWindow(h_);
         auto id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,h_,nullptr);
         DestroyMenu(menu);
@@ -111,10 +138,11 @@ class App {
         else if (!add && pos!=next.pins.end()) next.pins.erase(pos);
         else return;
         try {next.save();config_=std::move(next);PostMessageW(h_,msgWindows,0,0);}
-        catch (...) {MessageBoxW(h_,L"Could not save config.json.",L"macOS-for-Windows",MB_ICONERROR);}
+        catch (...) {MessageBoxW(h_,L"Не удалось сохранить config.json.",L"macOS-for-Windows",MB_ICONERROR);}
     }
     void screens(bool force=false) {
         auto screens=monitors();
+        std::erase_if(screens,[](const Monitor& m){return !m.primary;});
         bool same=screens.size()==layout_.size() && std::equal(screens.begin(),screens.end(),layout_.begin(),[](auto& a,auto& b){
             return a.device==b.device && EqualRect(&a.bounds,&b.bounds) && a.dpi==b.dpi && a.primary==b.primary;
         });
@@ -123,31 +151,19 @@ class App {
         overlays_.clear();layout_=std::move(screens);
         Actions actions{h_,[this](auto& p,bool a){pin(p,a);},
             [this](MediaCommand c){media_->command(c);},
-            [this](int value){media_->setVolume(value);},
-            [this](const std::wstring& key,POINT position){
-                auto next=config_;
-                next.widgetPositions[key]=position;
-                try {next.save();config_=std::move(next);}
-                catch (...) {MessageBoxW(h_,L"Could not save widget position.",L"macOS-for-Windows",MB_ICONERROR);}
-            }};
+            [this](int value){media_->setVolume(value);}};
         for (auto& m : layout_) {
             auto dock=std::make_unique<Overlay>(*gpu_,m,OverlayKind::dock,actions);
             dock->updateApps(entries_);overlays_.push_back(std::move(dock));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::menuBar,actions));
             auto island=std::make_unique<Overlay>(*gpu_,m,OverlayKind::island,actions);
             island->updateMedia(media_->snapshot());overlays_.push_back(std::move(island));
             overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::volume,actions));
-            for(auto kind:{OverlayKind::calendar,OverlayKind::system,OverlayKind::music}) {
-                auto it=config_.widgetPositions.find(Overlay::positionKey(m,kind));
-                std::optional<POINT> saved;
-                if(it!=config_.widgetPositions.end()) saved=it->second;
-                auto card=std::make_unique<Overlay>(*gpu_,m,kind,actions,saved);
-                card->updateMedia(media_->snapshot());
-                overlays_.push_back(std::move(card));
-            }
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::notifications,actions));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::tray,actions));
         }
         auto fg=GetForegroundWindow();
         for (auto& o : overlays_) o->visibility(fg);
+        updateWeather();
         gpu_->releaseScratch();
         guard_.refresh();
     }
@@ -190,24 +206,61 @@ class App {
     LRESULT message(UINT msg,WPARAM w,LPARAM l) {
         if (msg==taskbarCreated_) {tray();guard_.refresh();return 0;}
         switch(msg) {
+        case weatherReady:
+            if(w==weatherRequest_ && config_.weather) {
+                weather_=WeatherReading{int(LOWORD(l))-120,HIWORD(l)};
+                updateWeather();
+            }
+            return 0;
+        case WM_INPUT: {
+            POINT cursor{};
+            if(GetCursorPos(&cursor)) for(auto& o:overlays_) o->pointer(cursor);
+            return DefWindowProcW(h_,msg,w,l);
+        }
         case WM_COMMAND:
+            if(LOWORD(w)==openTray) {
+                for(auto& o:overlays_) if(o->trayPanel()) {anchorPopup(*o);o->showTray(entries_);}
+            }
+            if(LOWORD(w)==systemNotifications) {
+                INPUT keys[4]{};
+                const WORD codes[]{VK_LWIN,'N','N',VK_LWIN};
+                for(int i=0;i<4;++i) {
+                    keys[i].type=INPUT_KEYBOARD;
+                    keys[i].ki.wVk=codes[i];
+                    keys[i].ki.dwExtraInfo=replayMarker;
+                    keys[i].ki.dwFlags=(i>=2?KEYEVENTF_KEYUP:0)|(codes[i]==VK_LWIN?KEYEVENTF_EXTENDEDKEY:0);
+                }
+                SendInput(ARRAYSIZE(keys),keys,sizeof(INPUT));
+            }
+            if(LOWORD(w)==openNotifications) {
+                auto display=MonitorFromWindow(reinterpret_cast<HWND>(l),MONITOR_DEFAULTTONEAREST);
+                for(auto& o:overlays_) if(o->display()==display && o->notificationPanel()) {anchorPopup(*o);o->showNotifications();}
+            }
             if(LOWORD(w)==openVolume) {
                 auto display=MonitorFromWindow(reinterpret_cast<HWND>(l),MONITOR_DEFAULTTONEAREST);
-                for(auto& o:overlays_) if(o->display()==display && o->volumePanel()) o->showVolume();
+                for(auto& o:overlays_) if(o->display()==display && o->volumePanel()) {anchorPopup(*o);o->showVolume();}
             }
             if (LOWORD(w)==openLauncher && launcher_) {
-                POINT cursor{};GetCursorPos(&cursor);
-                auto monitor=l?MonitorFromWindow(reinterpret_cast<HWND>(l),MONITOR_DEFAULTTONEAREST):
-                               MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST);
-                auto it=std::find_if(layout_.begin(),layout_.end(),[&](const Monitor& m){return m.handle==monitor;});
-                if(it!=layout_.end()) launcher_->toggle(*it);
+                auto it=layout_.begin();
+                if(it!=layout_.end()) {
+                    int dockTop=it->bounds.bottom-px(80,it->dpi);
+                    for(const auto& overlay:overlays_) {
+                        RECT bounds{};
+                        if(overlay->isDock() && overlay->display()==it->handle && GetWindowRect(overlay->window(),&bounds)) {
+                            dockTop=bounds.top;
+                            break;
+                        }
+                    }
+                    launcher_->toggle(*it,dockTop);
+                }
             }
             if (LOWORD(w)==exitApp) PostMessageW(h_,WM_CLOSE,0,0);
             if (LOWORD(w)==openConfig) ShellExecuteW(nullptr,L"open",Config::directory().c_str(),nullptr,nullptr,SW_SHOW);
             if (LOWORD(w)==reloadConfig) {
                 try {config_=Config::load();}
-                catch (...) {MessageBoxW(h_,L"Check the JSON syntax and field types in config.json.",L"Reload failed",MB_ICONERROR);return 0;}
-                windows();screens(true);
+                catch (...) {MessageBoxW(h_,L"Проверьте синтаксис и типы полей в config.json.",L"Ошибка загрузки настроек",MB_ICONERROR);return 0;}
+                ++weatherRequest_;weather_.reset();
+                windows();screens(true);refreshWeather();
             }
             return 0;
         case msgWindows:if (gpu_) windows();return 0;
@@ -226,6 +279,7 @@ class App {
         case WM_TIMER:
             if(w==1) clock();
             if(w==4 && animator_) animator_->frame();
+            if(w==7) refreshWeather();
             return 0;
         case WM_TIMECHANGE:case WM_POWERBROADCAST:if (media_) clock();return TRUE;
         case WM_QUERYENDSESSION:return TRUE;
@@ -272,8 +326,12 @@ public:
         launcher_=std::make_unique<Launcher>(*gpu_,h_);
         animator_=std::make_unique<WindowAnimator>(h_);
         media_=std::make_unique<Media>(h_);
+        RAWINPUTDEVICE mouse{1,2,RIDEV_INPUTSINK,h_};
+        require(RegisterRawInputDevices(&mouse,1,sizeof(mouse)));
         tracker_.start(h_);
         windows();screens(true);tray();clock();
+        SetTimer(h_,7,15*60*1000,nullptr);
+        refreshWeather();
         power_=RegisterPowerSettingNotification(h_,&GUID_BATTERY_PERCENTAGE_REMAINING,DEVICE_NOTIFY_WINDOW_HANDLE);
         guard_.start(singleton); restoreEvent=guard_.stopSignal();
         startHook_=SetWindowsHookExW(WH_KEYBOARD_LL,startKey,GetModuleHandleW(nullptr),0);
@@ -298,6 +356,7 @@ public:
         if (hotkey_) UnregisterHotKey(h_,1);
         if (added_) {NOTIFYICONDATAW ni{sizeof(ni)};ni.hWnd=h_;ni.uID=1;Shell_NotifyIconW(NIM_DELETE,&ni);}
         media_.reset();
+        weatherWorker_=std::jthread{};
         if (h_) DestroyWindow(h_);
     }
 };
@@ -353,8 +412,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR commandLine,int) {
         SetUnhandledExceptionFilter(onCrash);
         App app;
         return app.run(mutex.value);
-    } catch (const std::exception& e) {
-        if(interactive) MessageBoxA(nullptr,e.what(),"macOS-for-Windows",MB_OK|MB_ICONERROR);
+    } catch (const std::exception&) {
+        if(interactive) MessageBoxW(nullptr,L"Не удалось запустить приложение. Проверьте конфигурацию и доступность сочетания Ctrl + Shift + Q.",L"macOS-for-Windows",MB_OK|MB_ICONERROR);
         return 1;
     } catch (...) {return 1;}
 }

@@ -1,6 +1,6 @@
 # macOS-for-Windows
 
-A native x64 desktop overlay for Windows 11. Each display has a floating Dock, menu bar, Dynamic Island and desktop cards. The interface follows the scale and position of each display, including displays to the left of or above the primary screen.
+A native x64 desktop overlay for Windows 11. The Dock and its panels appear only on the primary display. Secondary displays retain their Windows taskbars and work areas.
 
 ## Run
 
@@ -8,7 +8,7 @@ Download `macOS-for-Windows.exe` from [Releases](https://github.com/getfers/macO
 
 For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup creates Start menu shortcuts and offers an optional sign-in launch for all users. Silent setup leaves this option off on a fresh install. The uninstaller requests a graceful exit before removing the executable. Close other users' sessions of the program before uninstalling a shared installation.
 
-**Exit with Ctrl + Shift + Q.** The Dock, Island and notification icon also have an **Exit** command. The Dock menu remains accessible while Explorer's notification area is hidden. Startup checks that the emergency hotkey is available before changing Explorer.
+**Exit with Ctrl + Shift + Q.** The Dock context menu and its background-app panel also offer **Выход**. The Dock menu remains accessible while Explorer's notification area is hidden. Startup checks that the emergency hotkey is available before changing Explorer.
 
 ## Controls
 
@@ -17,41 +17,43 @@ For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup crea
 | Hover over a Dock icon | Magnify the icon and its neighbours |
 | Click an icon | Activate its first window, or launch a pinned executable |
 | Right-click an icon | Select a window, pin or unpin the application |
-| Drop an EXE or an application shortcut onto a Dock | Pin its executable on all Docks |
+| Drop an EXE or an application shortcut onto a Dock | Pin its executable on the Dock |
 | Scroll a crowded Dock | Page through the applications that fit on that monitor |
-| Press and release Win, click the Dock grid, or click Apps | Open the installed-app launcher |
+| Press and release Winor click the Dock grid | Open the installed-app launcher |
 | Type in the launcher | Filter installed desktop and packaged apps using Windows AppsFolder |
 | Press Enter or click a result | Launch that app |
-| Click the input indicator or music note in the menu bar | Cycle the focused window's input layout or open the volume slider |
-| Drag a desktop card | Save its monitor-relative position |
-| Hover over the Island | Expand the current track and playback controls |
-| Click the Island header | Keep the Island open, or collapse it |
+| Click the input indicator or music note in the Dock | Cycle the focused window's input layout or open the volume mixer |
+| Click the date in the Dock | Open the notification panel and launch Windows Notification Center |
+| Move the pointer into the top-centre 250 × 8 px zone | Slide the Island into view. Leaving it starts a 500 ms hide delay |
+| Click the caret in the Dock | See available application windows and the Exit command |
 | Click − or + | Change the default multimedia output volume by five percentage points |
 
-The Dock groups windows by executable path. Dots identify groups with open windows. Foreground fullscreen windows hide the widgets on the displays they cover. A media player must publish a Windows system media session to provide metadata, artwork or transport controls. The compact battery field shows AC on a desktop without a reported battery percentage.
+The Dock groups windows by executable path. Dots identify groups with open windows. Foreground fullscreen windows hide overlays on the primary display. A player must publish a Windows system media session to provide metadata, artwork or transport controls.
+
+The launcher is anchored 14 DIPs above the Dock on the primary monitor. The mixer displays master volume, the default output device and sound sessions on that device. Click the output row for Windows sound settings or scroll to reach more sessions. Interface labels are displayed in Russian. Windows and installed apps supply app names, audio device names and track metadata in their own languages.
 
 ## Configuration
 
-The first launch creates `%APPDATA%\macOS-for-Windows\config.json`. Use **Open configuration folder**, edit the UTF-8 file and choose **Reload configuration**. A malformed file leaves the current configuration active. Pin changes use a temporary file and an atomic replacement. Missing executables stay in the list so a disconnected drive can be reattached.
+The first launch creates `%APPDATA%\macOS-for-Windows\config.json`. Use **Открыть папку настроек**, edit the UTF-8 file and choose **Перечитать настройки**. A malformed file leaves the current configuration active. Pin changes use a temporary file and an atomic replacement. Missing executables stay in the list so a disconnected drive can be reattached.
 
 ```json
 {
   "pinned": ["C:\\Windows\\explorer.exe"],
-  "widgetPositions": {}
+  "weather": null
 }
 ```
 
-A dropped shortcut contributes its executable path. Shortcut arguments and working directories are outside the pin format. Version 1.0.2 places Island on every display and retires the old `islandOnAllMonitors` preference.
+A dropped shortcut contributes its executable path. Shortcut arguments and working directories are outside the pin format. For weather, replace null with an object containing latitude and longitude for your chosen city. For example, use {"latitude": 52.52, "longitude": 13.41} for Berlin. The app sends only the configured coordinates rounded to two decimal places. It requests temperature and WMO conditions every 15 minutes while running. Data by [Open-Meteo](https://open-meteo.com/en/docs).
 
 ## Rendering and idle work
 
 One D3D11 hardware device backs Direct2D, DirectWrite and DirectComposition across all overlays. Shell icons and thumbnails are decoded through WIC. Each visible Dock icon has a retained composition visual. Pointer movement retargets a damped spring, which DirectComposition evaluates between input events. The application has no continuous render loop. The UI thread waits in `GetMessageW`. The clock schedules its next minute boundary. Playback, battery, cursor and desktop events trigger the other updates.
 
-DWM acrylic depends on Windows transparency settings and compositor support. A translucent rounded fill remains available when the backdrop is unavailable. RAM below 50 MB and 60/120+ Hz presentation are performance targets. Driver memory, DPI, icon count, active windows and display refresh rate affect measurements. For a useful idle baseline, report both processes' working sets, the measurement interval and the monitor configuration. Measure animation cadence on the compositor with a graphics trace.
+DWM acrylic depends on Windows transparency settings and compositor support. Each panel clips the backdrop to its rounded HWND region and paints a single physical-pixel edge. A translucent rounded fill remains available when the backdrop is unavailable. RAM below 50 MB and 60/120+ Hz presentation are performance targets. Driver memory, DPI, icon count, active windows and display refresh rate affect measurements. For a useful idle baseline, report both processes' working sets, the measurement interval and the monitor configuration. Measure animation cadence on the compositor with a graphics trace.
 
 ## Session recovery
 
-The UI starts a second instance of the same executable in recovery mode. Only that instance changes Explorer. It snapshots the autohide flag, taskbar visibility and work areas, watches an inherited process handle and restores the shell on exit. It frees the full monitor work area at session start and on display changes. An out-of-context WinEvent hook re-hides taskbars when Explorer shows them. The notification is delivered after the show operation, so a transient Explorer frame is possible. Explorer restarts trigger a refresh. Recovery remaps saved work-area insets to the current bounds of displays still connected.
+The UI starts a second instance of the same executable in recovery mode. Only that instance changes Explorer. It snapshots primary taskbar visibility and the primary work area, watches an inherited process handle and restores the shell on exit. Global autohide and secondary taskbars stay in their existing state. A WinEvent callback hides the primary taskbar if Explorer brings it back. The callback follows Explorer's show operation, so a transient Explorer frame is possible.
 
 A normal exit wakes the helper and waits for restoration. If Task Manager terminates the **UI process alone**, the process handle signals independently of destructors, exception handlers or the message loop. Both processes exit after restoration. There is no Windows service or scheduled task. An explicit installer sign-in option and the JSON preferences are persistent by design.
 
@@ -78,7 +80,7 @@ The native self-test checks signed monitor coordinates, work-area remapping, DPI
 
 On an interactive Windows 11 desktop, verify mixed-DPI displays, a display disconnect, fullscreen enter/leave, pin/drop/reload and supported media-player controls. Compare all monitors' taskbar visibility and work areas before launch and after both graceful and forced UI-process exit. A hosted build cannot establish physical refresh cadence, the visual result of acrylic or a working-set ceiling on another GPU.
 
-To run the interactive regression check, close any running instance, leave the pointer away from the widgets, and run the following command. The script starts two short sessions on your current desktop. It checks the number of Docks, expands and collapses the Island, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases.
+To run the interactive regression check, close any running instance, leave the pointer away from the top edge, and run the following command. The script starts two short sessions on your current desktop. It checks the number of Docks, verifies the Island starts hidden, slides in and observes its hide delay, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases.
 
 ```powershell
 ./tests/Session.ps1 -Executable ./build/Release/macOS-for-Windows.exe
@@ -107,4 +109,4 @@ On the 165 Hz primary display, a DXGI Desktop Duplication probe compared the Isl
 | Media | Event-driven C++/WinRT media sessions, bounded artwork reads and endpoint volume |
 | Config / main | Preferences, tray, hotkey, display reconciliation and process lifetime |
 
-The menu bar's overflow opens this overlay's commands. Third-party notification items continue to belong to Explorer. Some windows, including protected surfaces and minimized apps which stop supplying a DWM preview, can yield a blank or unavailable thumbnail. Windows still owns its underlying window transitions. The media card uses the current Windows media session.
+The Dock caret shows available app windows, rather than forwarding private Explorer tray callbacks. The glass notification panel opens the system notification centre. Some windows, including protected surfaces and minimized apps which stop supplying a DWM preview, can yield a blank or unavailable thumbnail. Windows still owns its underlying window transitions.

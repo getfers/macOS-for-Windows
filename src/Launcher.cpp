@@ -1,5 +1,5 @@
 #include "Launcher.h"
-#include "Overlay.h"
+#include "Glass.h"
 #include <shobjidl.h>
 
 namespace {
@@ -28,7 +28,7 @@ void Launcher::enumerate() {
         return CompareStringOrdinal(a.name.c_str(),-1,b.name.c_str(),-1,TRUE)==CSTR_LESS_THAN;
     });
 }
-void Launcher::toggle(const Monitor& monitor) {
+void Launcher::toggle(const Monitor& monitor,int dockTop) {
     if (window_ && IsWindowVisible(window_) && !closing_) {close();return;}
     if (!window_) {
         static ATOM type=[]{
@@ -38,7 +38,7 @@ void Launcher::toggle(const Monitor& monitor) {
         }();
         require(type!=0);
         require(CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,MAKEINTATOM(type),
-            L"Applications",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),this)!=nullptr);
+            L"Пуск",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),this)!=nullptr);
         applyAcrylic(window_);
         check(renderer_.comp->CreateTargetForHwnd(window_,TRUE,&target_));
         check(renderer_.comp->CreateVisual(&root_));
@@ -47,15 +47,14 @@ void Launcher::toggle(const Monitor& monitor) {
     closing_=false;KillTimer(window_,1);
     enumerate();query_.clear();page_=0;monitor_=monitor;
     const auto& b=monitor.bounds;
-    width_=std::min(780.f,(b.right-b.left)*96.f/monitor.dpi-28);
-    height_=std::min(545.f,(b.bottom-b.top)*96.f/monitor.dpi-40);
-    columns_=std::max(1,int((width_-32)/103));
-    rows_=std::max(1,int((height_-108)/97));
+    const int bottom=dockTop-px(14,monitor.dpi);
+    width_=std::min(760.f,(b.right-b.left)*96.f/monitor.dpi-24);
+    height_=std::min(540.f,(bottom-b.top)*96.f/monitor.dpi-12);
+    columns_=std::max(1,int((width_-32)/102));
+    rows_=std::max(1,int((height_-gridTop_-28)/rowHeight_));
     int w=px(width_,monitor.dpi),h=px(height_,monitor.dpi);
-    SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,b.top+(b.bottom-b.top-h)/2,w,h,SWP_NOACTIVATE);
-    int radius=px(40,monitor.dpi);
-    auto mask=CreateRoundRectRgn(0,0,w+1,h+1,radius,radius);
-    if (mask && !SetWindowRgn(window_,mask,TRUE)) DeleteObject(mask);
+    require(SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,bottom-h,w,h,SWP_NOACTIVATE));
+    clipGlass(window_,0,0,w,h,px(23,monitor.dpi));
     draw();fade(0,1);
     ShowWindow(window_,SW_SHOW);
     SetForegroundWindow(window_);SetFocus(window_);
@@ -70,21 +69,22 @@ void Launcher::draw() {
     if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
     panel_=renderer_.layer(px(width_,monitor_.dpi),px(height_,monitor_.dpi),monitor_.dpi,[&]{
         auto ink=D2D1::ColorF(.94f,.97f,1);
-        renderer_.rounded(rect(.5f,.5f,width_-.5f,height_-.5f),20,D2D1::ColorF(.09f,.14f,.20f,.68f));
-        renderer_.rounded(rect(.5f,.5f,width_-.5f,height_-.5f),20,D2D1::ColorF(1,1,1,.22f),true);
-        renderer_.text(L"Applications",rect(24,12,width_-24,43),20,ink,true);
-        renderer_.rounded(rect(22,49,width_-22,82),10,D2D1::ColorF(1,1,1,.11f));
-        renderer_.text(query_.empty()?L"Search installed apps":query_,rect(34,49,width_-30,82),15,ink);
+        paintGlass(renderer_,width_,height_,23,.35f);
+        renderer_.rounded(rect(17,16,width_-17,53),12,D2D1::ColorF(.02f,.03f,.05f,.53f));
+        renderer_.text(L"⌕",rect(28,16,50,53),18,ink);
+        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(51,16,width_-29,53),15,ink);
+        renderer_.text(query_.empty()?L"Все приложения":L"Результаты поиска",rect(20,59,width_-20,84),14,ink,true);
         const float cell=(width_-32)/columns_;
         for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
             const auto& app=items_[visible_[page_*capacity+n]];
-            float left=16+float(n%columns_)*cell,top=90+float(n/columns_)*97;
+            float left=16+float(n%columns_)*cell,top=gridTop_+float(n/columns_)*rowHeight_;
             float middle=left+cell/2;
-            renderer_.shellIcon(app.path,rect(middle-25,top+6,middle+25,top+56));
+            renderer_.rounded(rect(middle-28,top,middle+28,top+56),15,D2D1::ColorF(1,1,1,.08f));
+            renderer_.shellIcon(app.path,rect(middle-24,top+3,middle+24,top+51));
             auto label=app.name.size()>16 ? app.name.substr(0,15)+L"…" : app.name;
-            renderer_.text(label,rect(left+8,top+58,left+cell-3,top+84),13,ink);
+            renderer_.text(label,rect(left+5,top+49,left+cell-3,top+71),12,ink);
         }
-        if(visible_.empty()) renderer_.text(L"No matching apps",rect(25,92,width_-25,141),16,ink);
+        if(visible_.empty()) renderer_.text(L"Приложения не найдены",rect(25,92,width_-25,141),16,ink);
         if(visible_.size()>capacity) {
             auto pages=std::to_wstring(page_+1)+L" / "+std::to_wstring((visible_.size()+capacity-1)/capacity);
             renderer_.text(pages,rect(width_-95,height_-29,width_-12,height_-4),13,ink);
@@ -104,6 +104,13 @@ void Launcher::fade(float from,float to) {
     check(animation->End(duration,to));
     check(effect->SetOpacity(animation.Get()));
     check(root_->SetEffect(effect.Get()));
+    ComPtr<IDCompositionAnimation> slide;
+    check(renderer_.comp->CreateAnimation(&slide));
+    const float lift=float(px(12,monitor_.dpi));
+    const float shift=-delta*lift;
+    check(slide->AddCubic(0,(1-from)*lift,0,3*shift/(duration*duration),-2*shift/(duration*duration*duration)));
+    check(slide->End(duration,(1-to)*lift));
+    check(root_->SetOffsetY(slide.Get()));
     renderer_.commit();
 }
 void Launcher::hide() {
@@ -121,8 +128,9 @@ void Launcher::launch(size_t index) {
     if(SUCCEEDED(SHParseDisplayName(items_[visible_[index]].path.c_str(),nullptr,&pidl,0,nullptr))) {
         SHELLEXECUTEINFOW cmd{sizeof(cmd)};
         cmd.fMask=SEE_MASK_IDLIST;cmd.lpIDList=pidl;cmd.nShow=SW_SHOWNORMAL;
-        hide();
-        ShellExecuteExW(&cmd);CoTaskMemFree(pidl);
+        const auto opened=ShellExecuteExW(&cmd);
+        CoTaskMemFree(pidl);
+        if(opened) hide();
     }
 }
 LRESULT CALLBACK Launcher::proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
@@ -138,6 +146,9 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
 }
 LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
     switch(msg) {
+    case WM_SIZE:
+        if(width_>0) clipGlass(window_,0,0,LOWORD(l),HIWORD(l),px(23,monitor_.dpi));
+        return 0;
     case WM_TIMER:hide();return 0;
     case WM_ACTIVATE:if(LOWORD(w)==WA_INACTIVE && IsWindowVisible(window_)) close();return 0;
     case WM_DPICHANGED:hide();return 0;
@@ -159,8 +170,8 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
         draw();return 0;
     case WM_LBUTTONUP:{
         float x=GET_X_LPARAM(l)*96.f/monitor_.dpi,y=GET_Y_LPARAM(l)*96.f/monitor_.dpi;
-        if(x>=16 && x<width_-16 && y>=90 && y<90+rows_*97.f) {
-            size_t row=size_t((y-90)/97),column=size_t((x-16)*columns_/(width_-32));
+        if(x>=16 && x<width_-16 && y>=gridTop_ && y<gridTop_+rows_*rowHeight_) {
+            size_t row=size_t((y-gridTop_)/rowHeight_),column=size_t((x-16)*columns_/(width_-32));
             launch(page_*columns_*rows_+row*columns_+column);
         }
         return 0;

@@ -151,7 +151,13 @@ void Renderer::shellIcon(const std::wstring& path,D2D1_RECT_F bounds) {
         PIDLIST_ABSOLUTE pidl{};
         SHFILEINFOW info{};
         if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))) {
-            SHGetFileInfoW(reinterpret_cast<LPCWSTR>(pidl),0,&info,sizeof(info),SHGFI_PIDL|SHGFI_ICON|SHGFI_LARGEICON);
+              auto id=reinterpret_cast<LPCWSTR>(pidl);
+              if(SHGetFileInfoW(id,0,&info,sizeof(info),SHGFI_PIDL|SHGFI_SYSICONINDEX)) {
+                  ComPtr<IImageList> images;
+                  if(SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE,IID_PPV_ARGS(&images))))
+                      images->GetIcon(info.iIcon,ILD_TRANSPARENT,&info.hIcon);
+              }
+              if(!info.hIcon) SHGetFileInfoW(id,0,&info,sizeof(info),SHGFI_PIDL|SHGFI_ICON|SHGFI_LARGEICON);
             CoTaskMemFree(pidl);
         }
         bool owned=info.hIcon!=nullptr;

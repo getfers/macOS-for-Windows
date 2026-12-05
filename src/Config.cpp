@@ -42,13 +42,13 @@ Config Config::load() {
     std::ifstream in(path);
     Json data = Json::parse(in);
     if (!data.is_object()) throw std::runtime_error("config.json must contain an object");
-    const auto positions=data.value("widgetPositions",Json::object());
-    if (!positions.is_object()) throw std::runtime_error("widgetPositions must contain an object");
-    for (const auto& [key,point]:positions.items()) {
-        if (point.is_array() && point.size()==2 && point[0].is_number_integer() && point[1].is_number_integer()) {
-            std::u8string name(key.begin(),key.end());
-            v.widgetPositions.emplace(fs::path(name).wstring(),POINT{point[0].get<LONG>(),point[1].get<LONG>()});
-        }
+    if(data.contains("weather") && !data["weather"].is_null()) {
+        const auto& coordinates=data["weather"];
+        WeatherLocation location{coordinates.at("latitude").get<double>(),coordinates.at("longitude").get<double>()};
+        if(!std::isfinite(location.latitude) || !std::isfinite(location.longitude) ||
+           std::abs(location.latitude)>90 || std::abs(location.longitude)>180)
+            throw std::runtime_error("Invalid weather coordinates");
+        v.weather=location;
     }
     for (const auto& pin : data.value("pinned", std::vector<std::string>{})) {
         fs::path file = std::u8string(pin.begin(), pin.end());
@@ -63,11 +63,7 @@ void Config::save() const {
     const auto dir = directory();
     fs::create_directories(dir);
     Json j{{"pinned", Json::array()}};
-    j["widgetPositions"]=Json::object();
-    for (const auto& [name,point]:widgetPositions) {
-        auto utf=fs::path(name).u8string();
-        j["widgetPositions"][std::string(utf.begin(),utf.end())]={point.x,point.y};
-    }
+    j["weather"]=weather?Json{{"latitude",weather->latitude},{"longitude",weather->longitude}}:Json(nullptr);
     for (const auto& p : pins) {
         auto utf = p.u8string();
         j["pinned"].push_back(std::string(utf.begin(), utf.end()));

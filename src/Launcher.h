@@ -16,6 +16,7 @@ class Launcher {
     size_t page_{};
     float width_{}, height_{};
     int columns_{}, rows_{};
+    static constexpr float gridTop_=92, rowHeight_=78;
     bool closing_{};
     void enumerate();
     void draw();
@@ -27,6 +28,6 @@ class Launcher {
 public:
     Launcher(Renderer&,HWND);
     ~Launcher();
-    void toggle(const Monitor&);
+    void toggle(const Monitor&,int dockTop);
     void hide();
 };
