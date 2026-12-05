@@ -22,6 +22,7 @@ class Renderer {
     ComPtr<IDWriteFactory> write_;
     ComPtr<IWICImagingFactory> wic_;
     std::map<std::wstring,ComPtr<ID2D1Bitmap1>> icons_;
+    std::map<std::wstring,ComPtr<ID2D1Bitmap1>> shellIcons_;
     std::map<std::pair<int,bool>,ComPtr<IDWriteTextFormat>> fonts_;
     ComPtr<ID2D1Bitmap1> bitmap(IWICBitmapSource*, UINT limit);
 public:
@@ -33,6 +34,7 @@ public:
     void text(const std::wstring&,D2D1_RECT_F,float size,D2D1_COLOR_F,bool bold=false);
     void rounded(D2D1_RECT_F,float radius,D2D1_COLOR_F,bool stroke=false);
     void icon(const Entry&,D2D1_RECT_F);
+    void shellIcon(const std::wstring&,D2D1_RECT_F);
     void prune(const std::vector<Entry>&);
     ComPtr<ID2D1Bitmap1> artwork(const std::vector<BYTE>&);
     enum Axis { both, horizontal, vertical };

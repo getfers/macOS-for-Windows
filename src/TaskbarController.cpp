@@ -3,7 +3,7 @@
 
 namespace {
 struct Bar { HWND hwnd; DWORD pid; bool visible; };
-struct WorkArea { RECT bounds, original, applied; bool changed{}; };
+struct WorkArea { RECT bounds, original; };
 bool isBar(HWND h) {
     wchar_t cls[64]{};
     GetClassNameW(h, cls, 64);
@@ -16,80 +16,76 @@ std::vector<HWND> bars() {
     while ((h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr))) list.push_back(h);
     return list;
 }
-// Only release an edge whose reservation actually ends at the taskbar.
-RECT withoutBar(RECT w, const RECT& b, const RECT& t) {
-    if (t.right - t.left >= t.bottom - t.top) {
-        if (w.bottom == t.top && t.bottom == b.bottom) w.bottom = b.bottom;
-        if (w.top == t.bottom && t.top == b.top) w.top = b.top;
-    } else {
-        if (w.left == t.right && t.left == b.left) w.left = b.left;
-        if (w.right == t.left && t.right == b.right) w.right = b.right;
-    }
-    return w;
-}
-void setWork(RECT r) {
-    require(SystemParametersInfoW(SPI_SETWORKAREA, 0, &r, 0));
-}
 struct ShellSession {
     std::vector<Bar> windows;
     std::map<std::wstring, WorkArea> areas;
+    HWND primary{};
+    std::optional<UINT_PTR> originalFlags;
+
+    void hide(HWND h) {
+        if (!isBar(h)) return;
+        DWORD pid{};
+        GetWindowThreadProcessId(h,&pid);
+        auto found=std::find_if(windows.begin(),windows.end(),[&](const Bar& bar){
+            return bar.hwnd==h && bar.pid==pid;
+        });
+        if (found==windows.end()) windows.push_back({h,pid,IsWindowVisible(h)!=FALSE});
+        if (IsWindowVisible(h)) ShowWindow(h,SW_HIDE);
+    }
+
     void apply() {
-        auto screens = monitors();
-        auto handles = bars();
-        bool workChanged=false;
-        std::erase_if(windows, [](const Bar& b){ return !IsWindow(b.hwnd) || !isBar(b.hwnd); });
-        for (auto& m : screens) {
-            auto [it, fresh] = areas.try_emplace(m.device, WorkArea{m.bounds,m.work,m.work});
-            auto& a = it->second;
-            auto expected = relocateWork(a.applied, a.bounds, m.bounds);
-            auto original = relocateWork(a.original, a.bounds, m.bounds);
-            // Explorer may have re-established reservations after a mode change.
-            if (!fresh) original=restoreInsets(m.work,expected,original);
-            a = {m.bounds, original, m.work, !EqualRect(&original, &m.work)};
-            RECT wanted = m.work;
-            for (auto h : handles) {
-                if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != m.handle) continue;
-                DWORD pid{};
-                GetWindowThreadProcessId(h, &pid);
-                auto found = std::find_if(windows.begin(),windows.end(),[&](auto& b){
-                    return b.hwnd == h && b.pid == pid;
-                });
-                bool visible = IsWindowVisible(h) != FALSE;
-                if (found == windows.end()) windows.push_back({h,pid,visible});
-                RECT r{};
-                if (GetWindowRect(h,&r) && (visible || a.changed)) wanted = withoutBar(wanted,m.bounds,r);
-                if (visible) ShowWindow(h, SW_HIDE);
-            }
-            if (!EqualRect(&wanted, &m.work)) {
-                setWork(wanted);
-                workChanged=true;
-                a.applied = wanted;
-                a.changed = !EqualRect(&wanted,&a.original);
+        auto screens=monitors();
+        auto handles=bars();
+        std::erase_if(windows,[](const Bar& b){return !isBar(b.hwnd);});
+        // Capture work areas and visibility before Explorer changes its autohide state.
+        for (const auto& m : screens) {
+            auto [it,fresh]=areas.try_emplace(m.device,WorkArea{m.bounds,m.work});
+            if (!fresh) {
+                auto& a=it->second;
+                a.original=relocateWork(a.original,a.bounds,m.bounds);
+                a.bounds=m.bounds;
             }
         }
-        std::erase_if(areas, [&](const auto& pair){
-            return std::none_of(screens.begin(),screens.end(),[&](auto& m){return pair.first == m.device;});
-        });
-        if (workChanged) SendNotifyMessageW(HWND_BROADCAST,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
+        for (auto h:handles) hide(h);
+        auto bar=FindWindowW(L"Shell_TrayWnd",nullptr);
+        if (bar && bar!=primary) {
+            APPBARDATA data{sizeof(data),bar};
+            auto flags=SHAppBarMessage(ABM_GETSTATE,&data);
+            if (!originalFlags) originalFlags=flags;
+            primary=bar;
+            data.lParam=static_cast<LPARAM>(flags|ABS_AUTOHIDE);
+            SHAppBarMessage(ABM_SETSTATE,&data);
+            for (auto h:handles) hide(h);
+        }
+        for (const auto& m:monitors()) {
+            auto it=areas.find(m.device);
+            if (it==areas.end()) continue;
+            RECT full=m.bounds;
+            if (!EqualRect(&m.work,&full))
+                require(SystemParametersInfoW(SPI_SETWORKAREA,0,&full,SPIF_SENDCHANGE));
+        }
     }
     ~ShellSession() noexcept {
+        if (originalFlags) if (auto h=FindWindowW(L"Shell_TrayWnd",nullptr)) {
+            APPBARDATA data{sizeof(data),h};
+            data.lParam=static_cast<LPARAM>(*originalFlags);
+            SHAppBarMessage(ABM_SETSTATE,&data);
+        }
         for (auto& b : windows) {
             DWORD pid{};
             GetWindowThreadProcessId(b.hwnd,&pid);
-            if (pid == b.pid && isBar(b.hwnd) && b.visible) ShowWindow(b.hwnd,SW_SHOWNA);
+            if (pid==b.pid && isBar(b.hwnd) && (IsWindowVisible(b.hwnd)!=FALSE)!=b.visible)
+                ShowWindow(b.hwnd,b.visible?SW_SHOWNA:SW_HIDE);
         }
         try {
             for (const auto& m : monitors()) {
                 auto it = areas.find(m.device);
-                if (it == areas.end() || !it->second.changed) continue;
+                if (it == areas.end()) continue;
                 auto& a = it->second;
                 RECT r = relocateWork(a.original,a.bounds,m.bounds);
-                RECT applied = relocateWork(a.applied,a.bounds,m.bounds);
-                auto restore=restoreInsets(m.work,applied,r);
-                if (!EqualRect(&restore,&m.work))
-                    SystemParametersInfoW(SPI_SETWORKAREA,0,&restore,0);
+                if (!EqualRect(&r,&m.work))
+                    SystemParametersInfoW(SPI_SETWORKAREA,0,&r,SPIF_SENDCHANGE);
             }
-            SendNotifyMessageW(HWND_BROADCAST,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
         } catch (...) {}
     }
 };
@@ -110,12 +106,27 @@ int runRecovery(const wchar_t* handles) {
     SetProcessShutdownParameters(0x100,0);
     ShellSession session;
     if (WaitForMultipleObjects(2,h,FALSE,0) != WAIT_TIMEOUT) return 0;
+    static ShellSession* active{};
+    active=&session;
+    const auto hook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_SHOW,nullptr,
+        [](HWINEVENTHOOK,DWORD,HWND window,LONG object,LONG child,DWORD,DWORD) {
+            if (object!=OBJID_WINDOW || child!=CHILDID_SELF) return;
+            try { active->hide(window); } catch (...) { PostQuitMessage(1); }
+        },0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+    require(hook!=nullptr);
+    struct Hook { HWINEVENTHOOK value; ~Hook(){ UnhookWinEvent(value); } } subscription{hook};
     session.apply();
     require(SetEvent(h[3]));
     for (;;) {
-        auto result = WaitForMultipleObjects(3,h,FALSE,INFINITE);
+        auto result = MsgWaitForMultipleObjectsEx(3,h,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         if (result == WAIT_OBJECT_0 + 2) session.apply();
-        else return result == WAIT_FAILED ? 1 : 0;
+        else if (result==WAIT_OBJECT_0+3) {
+            MSG message{};
+            while (PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) {
+                if (message.message==WM_QUIT) return static_cast<int>(message.wParam);
+                DispatchMessageW(&message);
+            }
+        } else return result==WAIT_FAILED ? 1 : 0;
     }
 }
 

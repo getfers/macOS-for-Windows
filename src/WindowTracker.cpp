@@ -28,12 +28,9 @@ void CALLBACK WindowTracker::event(HWINEVENTHOOK, DWORD type, HWND h,LONG obj,LO
     if (!self || !h || child != CHILDID_SELF || (type >= EVENT_OBJECT_CREATE && obj != OBJID_WINDOW)) return;
     if (type >= EVENT_OBJECT_CREATE && type != EVENT_OBJECT_DESTROY && GetAncestor(h,GA_ROOT) != h) return;
     if (type == EVENT_OBJECT_LOCATIONCHANGE && h != GetForegroundWindow()) return;
-    if (type == EVENT_OBJECT_SHOW) {
-        wchar_t cls[64]{};
-        GetClassNameW(h,cls,64);
-        if (wcsstr(cls,L"TrayWnd")) PostMessageW(self->host_,msgGuard,0,0);
-    }
     if (type==EVENT_OBJECT_DESTROY && !self->known_.contains(h) && !self->changed_.contains(h)) return;
+    if ((type==EVENT_SYSTEM_MINIMIZESTART || type==EVENT_SYSTEM_MINIMIZEEND || type==EVENT_OBJECT_SHOW)
+        && eligible(h)) PostMessageW(self->host_,msgAnimate,type,reinterpret_cast<LPARAM>(h));
     try {
         if (type!=EVENT_OBJECT_LOCATIONCHANGE) self->changed_.insert(h);
         if (!self->queued_) self->queued_=PostMessageW(self->host_,msgWindows,0,0)!=FALSE;

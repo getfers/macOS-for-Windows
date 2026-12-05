@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(macOS-for-Windows VERSION 1.0.0 LANGUAGES CXX)
+project(macOS-for-Windows VERSION 1.0.2 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Configure on Windows with MSVC.")
 endif()
@@ -14,16 +14,17 @@ enable_language(RC)
 configure_file(src/Version.rc.in Version.rc @ONLY)
 add_executable(macOS-for-Windows WIN32
   src/main.cpp src/MonitorManager.cpp src/TaskbarController.cpp src/WindowTracker.cpp
-  src/Renderer.cpp src/Overlay.cpp src/Media.cpp src/Config.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/Version.rc")
+  src/Renderer.cpp src/Overlay.cpp src/Launcher.cpp src/Media.cpp src/Config.cpp
+  src/WindowAnimator.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/Version.rc")
 target_compile_features(macOS-for-Windows PRIVATE cxx_std_20)
 target_compile_definitions(macOS-for-Windows PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
   _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(macOS-for-Windows PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/EHsc;/permissive-;/utf-8;/bigobj>")
 target_link_libraries(macOS-for-Windows PRIVATE nlohmann_json::nlohmann_json
   d3d11 dxgi d2d1 dcomp dwrite dwmapi windowscodecs shcore shell32 shlwapi
-  comctl32 ole32 uuid user32 gdi32 powrprof windowsapp delayimp)
+  comctl32 ole32 uuid user32 gdi32 powrprof windowsapp wininet pdh delayimp)
 target_link_options(macOS-for-Windows PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:d2d1.dll
-  /DELAYLOAD:dcomp.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:shell32.dll)
+  /DELAYLOAD:dcomp.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:shell32.dll /DELAYLOAD:pdh.dll)
 install(TARGETS macOS-for-Windows RUNTIME DESTINATION ".")
 enable_testing()
 add_test(NAME NativeChecks COMMAND macOS-for-Windows --self-test)

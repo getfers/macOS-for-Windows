@@ -144,6 +144,25 @@ std::pair<float,float> Spring::at(double t) const {
     double c=std::cos(frequency*t), s=std::sin(frequency*t), e=std::exp(-decay*t);
     return {float(goal+e*(a*c+b*s)),float(e*((b*frequency-decay*a)*c-(a*frequency+decay*b)*s))};
 }
+void Renderer::shellIcon(const std::wstring& path,D2D1_RECT_F bounds) {
+    if(shellIcons_.size()>=96 && !shellIcons_.contains(path)) shellIcons_.clear();
+    auto [it,inserted]=shellIcons_.try_emplace(path);
+    if(inserted) {
+        PIDLIST_ABSOLUTE pidl{};
+        SHFILEINFOW info{};
+        if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))) {
+            SHGetFileInfoW(reinterpret_cast<LPCWSTR>(pidl),0,&info,sizeof(info),SHGFI_PIDL|SHGFI_ICON|SHGFI_LARGEICON);
+            CoTaskMemFree(pidl);
+        }
+        bool owned=info.hIcon!=nullptr;
+        if(!owned) info.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
+        ComPtr<IWICBitmap> bits;
+        auto hr=wic_->CreateBitmapFromHICON(info.hIcon,&bits);
+        if(owned) DestroyIcon(info.hIcon);
+        if(SUCCEEDED(hr)) it->second=bitmap(bits.Get(),96);
+    }
+    if(it->second) dc->DrawBitmap(it->second.Get(),bounds,1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+}
 void Renderer::animate(IDCompositionScaleTransform* scale,Spring& spring,float target,Axis axis) {
     if (std::abs(spring.goal-target)<.001f) return;
     auto now=Spring::Clock::now();

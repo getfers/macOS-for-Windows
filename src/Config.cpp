@@ -42,7 +42,14 @@ Config Config::load() {
     std::ifstream in(path);
     Json data = Json::parse(in);
     if (!data.is_object()) throw std::runtime_error("config.json must contain an object");
-    v.islandOnAll = data.value("islandOnAllMonitors", false);
+    const auto positions=data.value("widgetPositions",Json::object());
+    if (!positions.is_object()) throw std::runtime_error("widgetPositions must contain an object");
+    for (const auto& [key,point]:positions.items()) {
+        if (point.is_array() && point.size()==2 && point[0].is_number_integer() && point[1].is_number_integer()) {
+            std::u8string name(key.begin(),key.end());
+            v.widgetPositions.emplace(fs::path(name).wstring(),POINT{point[0].get<LONG>(),point[1].get<LONG>()});
+        }
+    }
     for (const auto& pin : data.value("pinned", std::vector<std::string>{})) {
         fs::path file = std::u8string(pin.begin(), pin.end());
         if (file.is_absolute() && samePath(file.extension(), L".exe") &&
@@ -55,7 +62,12 @@ Config Config::load() {
 void Config::save() const {
     const auto dir = directory();
     fs::create_directories(dir);
-    Json j{{"islandOnAllMonitors", islandOnAll}, {"pinned", Json::array()}};
+    Json j{{"pinned", Json::array()}};
+    j["widgetPositions"]=Json::object();
+    for (const auto& [name,point]:widgetPositions) {
+        auto utf=fs::path(name).u8string();
+        j["widgetPositions"][std::string(utf.begin(),utf.end())]={point.x,point.y};
+    }
     for (const auto& p : pins) {
         auto utf = p.u8string();
         j["pinned"].push_back(std::string(utf.begin(), utf.end()));

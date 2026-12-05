@@ -1,5 +1,7 @@
 #include "Config.h"
 #include "Overlay.h"
+#include "Launcher.h"
+#include "WindowAnimator.h"
 #include "TaskbarController.h"
 #include <dbt.h>
 #include <powersetting.h>
@@ -8,6 +10,43 @@
 namespace {
 std::atomic<HANDLE> restoreEvent{};
 std::atomic<HWND> mainWindow{};
+// A bare Win key opens the launcher. Forward the deferred Win down before
+// a shortcut key so Explorer still handles combinations such as Win+E.
+LRESULT CALLBACK startKey(int code,WPARAM event,LPARAM data) {
+    static DWORD pending{};
+    static bool forwarded{};
+    if(code!=HC_ACTION) return CallNextHookEx(nullptr,code,event,data);
+    const auto& key=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+    constexpr ULONG_PTR replayMarker=0x4c41554e;
+    if((key.flags & LLKHF_INJECTED) && key.dwExtraInfo==replayMarker)
+        return CallNextHookEx(nullptr,code,event,data);
+    bool down=(key.flags & LLKHF_UP)==0;
+    if(key.vkCode==VK_LWIN || key.vkCode==VK_RWIN) {
+        if(down && !pending && !forwarded) {pending=key.vkCode;return 1;}
+        if(down && pending==key.vkCode) return 1;
+        if(!down && pending==key.vkCode) {
+            pending=0;
+            if(auto h=mainWindow.load()) PostMessageW(h,WM_COMMAND,openLauncher,0);
+            return 1;
+        }
+        if(!down) forwarded=false;
+    }
+    if(pending && down) {
+        INPUT replay[2]{};
+        for(auto& input:replay) {
+            input.type=INPUT_KEYBOARD;
+            input.ki.dwExtraInfo=replayMarker;
+        }
+        replay[0].ki.wVk=static_cast<WORD>(pending);
+        replay[0].ki.dwFlags=KEYEVENTF_EXTENDEDKEY;
+        replay[1].ki.wVk=static_cast<WORD>(key.vkCode);
+        if(key.flags & LLKHF_EXTENDED) replay[1].ki.dwFlags=KEYEVENTF_EXTENDEDKEY;
+        pending=0;
+        forwarded=SendInput(ARRAYSIZE(replay),replay,sizeof(INPUT))!=0;
+        if(forwarded) return 1;
+    }
+    return CallNextHookEx(nullptr,code,event,data);
+}
 void restore() noexcept {if (auto h=restoreEvent.load()) SetEvent(h);}
 BOOL WINAPI console(DWORD type) {
     if (type==CTRL_C_EVENT || type==CTRL_BREAK_EVENT || type==CTRL_CLOSE_EVENT ||
@@ -35,11 +74,14 @@ class App {
     UINT taskbarCreated_{RegisterWindowMessageW(L"TaskbarCreated")};
     HPOWERNOTIFY power_{};
     HANDLE guardWait_{};
+    HHOOK startHook_{};
     Config config_;
     std::vector<Monitor> layout_;
     std::unique_ptr<Renderer> gpu_;
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<Overlay>> overlays_;
+    std::unique_ptr<Launcher> launcher_;
+    std::unique_ptr<WindowAnimator> animator_;
     std::unique_ptr<Media> media_;
     WindowTracker tracker_;
     TaskbarController guard_;
@@ -77,14 +119,31 @@ class App {
             return a.device==b.device && EqualRect(&a.bounds,&b.bounds) && a.dpi==b.dpi && a.primary==b.primary;
         });
         if (same && !force) return;
+        if(launcher_) launcher_->hide();
         overlays_.clear();layout_=std::move(screens);
-        Actions actions{h_,[this](auto& p,bool a){pin(p,a);},[this](MediaCommand c){media_->command(c);}};
+        Actions actions{h_,[this](auto& p,bool a){pin(p,a);},
+            [this](MediaCommand c){media_->command(c);},
+            [this](int value){media_->setVolume(value);},
+            [this](const std::wstring& key,POINT position){
+                auto next=config_;
+                next.widgetPositions[key]=position;
+                try {next.save();config_=std::move(next);}
+                catch (...) {MessageBoxW(h_,L"Could not save widget position.",L"macOS-for-Windows",MB_ICONERROR);}
+            }};
         for (auto& m : layout_) {
-            auto dock=std::make_unique<Overlay>(*gpu_,m,false,actions);
+            auto dock=std::make_unique<Overlay>(*gpu_,m,OverlayKind::dock,actions);
             dock->updateApps(entries_);overlays_.push_back(std::move(dock));
-            if (m.primary || config_.islandOnAll) {
-                auto island=std::make_unique<Overlay>(*gpu_,m,true,actions);
-                island->updateMedia(media_->snapshot());overlays_.push_back(std::move(island));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::menuBar,actions));
+            auto island=std::make_unique<Overlay>(*gpu_,m,OverlayKind::island,actions);
+            island->updateMedia(media_->snapshot());overlays_.push_back(std::move(island));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::volume,actions));
+            for(auto kind:{OverlayKind::calendar,OverlayKind::system,OverlayKind::music}) {
+                auto it=config_.widgetPositions.find(Overlay::positionKey(m,kind));
+                std::optional<POINT> saved;
+                if(it!=config_.widgetPositions.end()) saved=it->second;
+                auto card=std::make_unique<Overlay>(*gpu_,m,kind,actions,saved);
+                card->updateMedia(media_->snapshot());
+                overlays_.push_back(std::move(card));
             }
         }
         auto fg=GetForegroundWindow();
@@ -104,10 +163,45 @@ class App {
         SYSTEMTIME t{};GetLocalTime(&t);
         SetTimer(h_,1,60000-(t.wSecond*1000+t.wMilliseconds),nullptr);
     }
+    void animateWindow(DWORD event,HWND source) {
+        if(!animator_ || !IsWindow(source)) return;
+        RECT normal{};
+        if(FAILED(DwmGetWindowAttribute(source,DWMWA_EXTENDED_FRAME_BOUNDS,&normal,sizeof(normal)))) return;
+        WINDOWPLACEMENT placement{sizeof(placement)};
+        if(IsIconic(source) && GetWindowPlacement(source,&placement)) normal=placement.rcNormalPosition;
+        if(normal.right<=normal.left || normal.bottom<=normal.top) return;
+        auto display=MonitorFromWindow(source,MONITOR_DEFAULTTONEAREST);
+        if(event==EVENT_OBJECT_SHOW) {
+            auto monitor=std::find_if(layout_.begin(),layout_.end(),[&](const Monitor& m){return m.handle==display;});
+            if(IsIconic(source) || monitor==layout_.end() || coversMonitor(source,*monitor)) return;
+            RECT smaller=normal;
+            InflateRect(&smaller,-(normal.right-normal.left)/20,-(normal.bottom-normal.top)/20);
+            animator_->start(source,smaller,normal,0,255,200);
+            return;
+        }
+        for(const auto& o:overlays_) if(o->display()==display) {
+            auto icon=o->iconBounds(source);
+            if(!icon) continue;
+            if(event==EVENT_SYSTEM_MINIMIZESTART) animator_->start(source,normal,*icon,255,110,240);
+            else animator_->start(source,*icon,normal,110,255,240);
+            break;
+        }
+    }
     LRESULT message(UINT msg,WPARAM w,LPARAM l) {
         if (msg==taskbarCreated_) {tray();guard_.refresh();return 0;}
         switch(msg) {
         case WM_COMMAND:
+            if(LOWORD(w)==openVolume) {
+                auto display=MonitorFromWindow(reinterpret_cast<HWND>(l),MONITOR_DEFAULTTONEAREST);
+                for(auto& o:overlays_) if(o->display()==display && o->volumePanel()) o->showVolume();
+            }
+            if (LOWORD(w)==openLauncher && launcher_) {
+                POINT cursor{};GetCursorPos(&cursor);
+                auto monitor=l?MonitorFromWindow(reinterpret_cast<HWND>(l),MONITOR_DEFAULTTONEAREST):
+                               MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST);
+                auto it=std::find_if(layout_.begin(),layout_.end(),[&](const Monitor& m){return m.handle==monitor;});
+                if(it!=layout_.end()) launcher_->toggle(*it);
+            }
             if (LOWORD(w)==exitApp) PostMessageW(h_,WM_CLOSE,0,0);
             if (LOWORD(w)==openConfig) ShellExecuteW(nullptr,L"open",Config::directory().c_str(),nullptr,nullptr,SW_SHOW);
             if (LOWORD(w)==reloadConfig) {
@@ -117,7 +211,9 @@ class App {
             }
             return 0;
         case msgWindows:if (gpu_) windows();return 0;
-        case WM_DPICHANGED:case WM_DISPLAYCHANGE:case msgDisplays:
+        case msgAnimate:animateWindow(static_cast<DWORD>(w),reinterpret_cast<HWND>(l));return 0;
+        case WM_DISPLAYCHANGE:guard_.refresh();[[fallthrough]];
+        case WM_DPICHANGED:case msgDisplays:
             if (menu_) deferredDisplays_=true;
             else if (media_ && gpu_) screens();
             return 0;
@@ -126,9 +222,11 @@ class App {
             menu_=false;
             if(deferredDisplays_) {deferredDisplays_=false;PostMessageW(h_,msgDisplays,0,0);}
             return 0;
-        case msgGuard:guard_.refresh();return 0;
         case msgMedia:if (media_) for(auto& o:overlays_) o->updateMedia(media_->snapshot());return 0;
-        case WM_TIMER:if(w==1) clock();return 0;
+        case WM_TIMER:
+            if(w==1) clock();
+            if(w==4 && animator_) animator_->frame();
+            return 0;
         case WM_TIMECHANGE:case WM_POWERBROADCAST:if (media_) clock();return TRUE;
         case WM_QUERYENDSESSION:return TRUE;
         case WM_ENDSESSION:if (w) {restore();PostQuitMessage(0);}return 0;
@@ -140,7 +238,8 @@ class App {
         case msgFailure:{
             if (recovering_ || menu_) {restore();PostQuitMessage(2);return 0;}
             recovering_=true;
-            overlays_.clear();gpu_.reset();gpu_=std::make_unique<Renderer>();screens(true);
+            launcher_.reset();overlays_.clear();gpu_.reset();gpu_=std::make_unique<Renderer>();
+            launcher_=std::make_unique<Launcher>(*gpu_,h_);screens(true);
             recovering_=false; return 0;
         }
         }
@@ -170,11 +269,15 @@ public:
         if (!hotkey_) throw std::runtime_error("Ctrl+Shift+Q is already registered. Close the other hotkey owner and retry.");
         mainWindow=h_;
         gpu_=std::make_unique<Renderer>();
+        launcher_=std::make_unique<Launcher>(*gpu_,h_);
+        animator_=std::make_unique<WindowAnimator>(h_);
         media_=std::make_unique<Media>(h_);
         tracker_.start(h_);
         windows();screens(true);tray();clock();
         power_=RegisterPowerSettingNotification(h_,&GUID_BATTERY_PERCENTAGE_REMAINING,DEVICE_NOTIFY_WINDOW_HANDLE);
         guard_.start(singleton); restoreEvent=guard_.stopSignal();
+        startHook_=SetWindowsHookExW(WH_KEYBOARD_LL,startKey,GetModuleHandleW(nullptr),0);
+        require(startHook_!=nullptr);
         require(RegisterWaitForSingleObject(&guardWait_,guard_.process(),[](PVOID p,BOOLEAN){
             PostMessageW(static_cast<HWND>(p),WM_CLOSE,0,0);
         },h_,INFINITE,WT_EXECUTEONLYONCE));
@@ -184,10 +287,13 @@ public:
         return r<0?1:static_cast<int>(msg.wParam);
     }
     ~App() {
+        if(startHook_) UnhookWindowsHookEx(startHook_);
+        animator_.reset();
+        launcher_.reset();
+        overlays_.clear();
         guard_.stop();
         if (guardWait_) UnregisterWaitEx(guardWait_,INVALID_HANDLE_VALUE);
         restoreEvent=nullptr;mainWindow=nullptr;
-        overlays_.clear();
         if (power_) UnregisterPowerSettingNotification(power_);
         if (hotkey_) UnregisterHotKey(h_,1);
         if (added_) {NOTIFYICONDATAW ni{sizeof(ni)};ni.hWnd=h_;ni.uID=1;Shell_NotifyIconW(NIM_DELETE,&ni);}

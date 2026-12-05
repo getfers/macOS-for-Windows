@@ -16,12 +16,13 @@ struct Media::State {
     std::condition_variable changed;
     std::deque<MediaCommand> pending;
     NowPlaying last;
+    std::atomic<int> desiredVolume{0};
     bool stop{};
     explicit State(HWND h) : host(h) {}
     void push(MediaCommand cmd) {
         std::lock_guard guard(lock);
         if (stop) return;
-        if ((cmd == MediaCommand::refresh || cmd == MediaCommand::playback) &&
+        if ((cmd == MediaCommand::refresh || cmd == MediaCommand::playback || cmd==MediaCommand::setVolume) &&
             std::find(pending.begin(),pending.end(),cmd) != pending.end()) return;
         pending.push_back(cmd);
         changed.notify_one();
@@ -47,7 +48,7 @@ std::shared_ptr<const std::vector<BYTE>> artwork(const streams::IRandomAccessStr
     reader.ReadBytes(*bytes);
     return bytes;
 }
-int endpointVolume(MediaCommand cmd) {
+int endpointVolume(MediaCommand cmd,int desired) {
     ComPtr<IMMDeviceEnumerator> enumerator;
     ComPtr<IMMDevice> device;
     ComPtr<IAudioEndpointVolume> volume;
@@ -57,8 +58,9 @@ int endpointVolume(MediaCommand cmd) {
                            reinterpret_cast<void**>(volume.GetAddressOf())));
     float value{};
     check(volume->GetMasterVolumeLevelScalar(&value));
-    if (cmd == MediaCommand::louder || cmd == MediaCommand::quieter) {
-        value = std::clamp(value + (cmd == MediaCommand::louder ? .05f : -.05f),0.f,1.f);
+    if (cmd == MediaCommand::louder || cmd == MediaCommand::quieter || cmd==MediaCommand::setVolume) {
+        value = cmd==MediaCommand::setVolume ? desired/100.f :
+            std::clamp(value + (cmd == MediaCommand::louder ? .05f : -.05f),0.f,1.f);
         check(volume->SetMasterVolumeLevelScalar(value,nullptr));
     }
     return static_cast<int>(std::lround(100 * value));
@@ -71,6 +73,10 @@ Media::~Media() {
     if (thread_.joinable()) thread_.join();
 }
 void Media::command(MediaCommand c) { state_->push(c); }
+void Media::setVolume(int value) {
+    state_->desiredVolume=std::clamp(value,0,100);
+    state_->push(MediaCommand::setVolume);
+}
 NowPlaying Media::snapshot() const { std::lock_guard guard(state_->lock); return state_->last; }
 
 void Media::run(std::shared_ptr<State> s) {
@@ -101,8 +107,8 @@ void Media::run(std::shared_ptr<State> s) {
                 cmd = s->pending.front(); s->pending.pop_front();
             }
             try {
-                if (cmd == MediaCommand::volume || cmd == MediaCommand::louder || cmd == MediaCommand::quieter)
-                    out.volume = endpointVolume(cmd);
+                if (cmd == MediaCommand::volume || cmd == MediaCommand::louder || cmd == MediaCommand::quieter || cmd==MediaCommand::setVolume)
+                    out.volume = endpointVolume(cmd,s->desiredVolume.load());
                 else if (manager) {
                     auto current = manager.GetCurrentSession();
                     if (current != session) {

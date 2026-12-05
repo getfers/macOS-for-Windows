@@ -1,6 +1,6 @@
 # macOS-for-Windows
 
-A native x64 desktop overlay for Windows 11. Each display has its own floating Dock. The primary display also has a Dynamic Island for time, power and system media controls. Both widgets follow the scale and position of their display, including displays to the left of the primary screen.
+A native x64 desktop overlay for Windows 11. Each display has a floating Dock, menu bar, Dynamic Island and desktop cards. The interface follows the scale and position of each display, including displays to the left of or above the primary screen.
 
 ## Run
 
@@ -19,6 +19,11 @@ For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup crea
 | Right-click an icon | Select a window, pin or unpin the application |
 | Drop an EXE or an application shortcut onto a Dock | Pin its executable on all Docks |
 | Scroll a crowded Dock | Page through the applications that fit on that monitor |
+| Press and release Win, click the Dock grid, or click Apps | Open the installed-app launcher |
+| Type in the launcher | Filter installed desktop and packaged apps using Windows AppsFolder |
+| Press Enter or click a result | Launch that app |
+| Click the input indicator or music note in the menu bar | Cycle the focused window's input layout or open the volume slider |
+| Drag a desktop card | Save its monitor-relative position |
 | Hover over the Island | Expand the current track and playback controls |
 | Click the Island header | Keep the Island open, or collapse it |
 | Click − or + | Change the default multimedia output volume by five percentage points |
@@ -31,12 +36,12 @@ The first launch creates `%APPDATA%\macOS-for-Windows\config.json`. Use **Open c
 
 ```json
 {
-  "islandOnAllMonitors": false,
-  "pinned": ["C:\\Windows\\explorer.exe"]
+  "pinned": ["C:\\Windows\\explorer.exe"],
+  "widgetPositions": {}
 }
 ```
 
-A dropped shortcut contributes its executable path. Shortcut arguments and working directories are outside the pin format.
+A dropped shortcut contributes its executable path. Shortcut arguments and working directories are outside the pin format. Version 1.0.2 places Island on every display and retires the old `islandOnAllMonitors` preference.
 
 ## Rendering and idle work
 
@@ -46,7 +51,7 @@ DWM acrylic depends on Windows transparency settings and compositor support. A t
 
 ## Session recovery
 
-The UI starts a second instance of the same executable in recovery mode. Only that instance changes Explorer. It snapshots taskbar visibility and work areas, watches an inherited process handle and restores the shell on exit. Work-area writes are session-only. An already-hidden taskbar stays hidden. Explorer restarts and display changes trigger a refresh. Recovery remaps saved work-area insets to the current bounds of displays still connected.
+The UI starts a second instance of the same executable in recovery mode. Only that instance changes Explorer. It snapshots the autohide flag, taskbar visibility and work areas, watches an inherited process handle and restores the shell on exit. It frees the full monitor work area at session start and on display changes. An out-of-context WinEvent hook re-hides taskbars when Explorer shows them. The notification is delivered after the show operation, so a transient Explorer frame is possible. Explorer restarts trigger a refresh. Recovery remaps saved work-area insets to the current bounds of displays still connected.
 
 A normal exit wakes the helper and waits for restoration. If Task Manager terminates the **UI process alone**, the process handle signals independently of destructors, exception handlers or the message loop. Both processes exit after restoration. There is no Windows service or scheduled task. An explicit installer sign-in option and the JSON preferences are persistent by design.
 
@@ -79,7 +84,7 @@ To run the interactive regression check, close any running instance, leave the p
 ./tests/Session.ps1 -Executable ./build/Release/macOS-for-Windows.exe
 ```
 
-### Measurements on the development desktop
+### Measurements for version 1.0.0
 
 Two 1920 × 1080 displays ran at 96 DPI, with the secondary display at negative X. Both taskbars disappeared and both work areas grew by 48 physical pixels. Taskbar visibility and both work rectangles matched the original snapshots after graceful exit and forced termination of the UI process. The Island expanded and collapsed in both sessions.
 
@@ -97,5 +102,9 @@ On the 165 Hz primary display, a DXGI Desktop Duplication probe compared the Isl
 | TaskbarController | Recovery handshake, taskbar visibility and work-area restoration |
 | WindowTracker | Out-of-context WinEvents, window filtering and grouping |
 | Renderer / Overlay | Device resources, cached icons, compositor animations, widgets and hit testing |
+| WindowAnimator | Finite live DWM thumbnail transitions between visible windows and Dock tiles |
+| Launcher | AppsFolder enumeration, search, launch and compositor fade |
 | Media | Event-driven C++/WinRT media sessions, bounded artwork reads and endpoint volume |
 | Config / main | Preferences, tray, hotkey, display reconciliation and process lifetime |
+
+The menu bar's overflow opens this overlay's commands. Third-party notification items continue to belong to Explorer. Some windows, including protected surfaces and minimized apps which stop supplying a DWM preview, can yield a blank or unavailable thumbnail. Windows still owns its underlying window transitions. The media card uses the current Windows media session.

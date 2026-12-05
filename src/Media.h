@@ -11,7 +11,7 @@ struct NowPlaying {
     std::shared_ptr<const std::vector<BYTE>> art;
     int volume{-1};
 };
-enum class MediaCommand { refresh, playback, previous, toggle, next, quieter, louder, volume };
+enum class MediaCommand { refresh, playback, previous, toggle, next, quieter, louder, volume, setVolume };
 class Media {
     struct State;
     std::shared_ptr<State> state_;
@@ -21,5 +21,6 @@ public:
     explicit Media(HWND host);
     ~Media();
     void command(MediaCommand);
+    void setVolume(int);
     NowPlaying snapshot() const;
 };
