@@ -1,5 +1,6 @@
 #pragma once
 #include "Base.h"
+#include <set>
 struct Entry {
     fs::path file;
     std::wstring title;
@@ -8,8 +9,12 @@ struct Entry {
 };
 class WindowTracker {
     std::vector<HWINEVENTHOOK> hooks_;
-    static inline HWND host_{};
-    static inline bool queued_{};
+    struct Known { fs::path file; std::wstring title; DWORD pid; };
+    std::map<HWND,Known> known_;
+    std::set<HWND> changed_;
+    bool initialized_{}, queued_{};
+    HWND host_{};
+    static inline WindowTracker* active_{};
     static void CALLBACK event(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD);
 public:
     void start(HWND target);

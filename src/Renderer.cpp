@@ -1,5 +1,6 @@
 #include "Renderer.h"
 #include <commoncontrols.h>
+#include <dxgi1_3.h>
 
 Renderer::Renderer() {
     check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -9,6 +10,7 @@ Renderer::Renderer() {
     ComPtr<ID2D1Factory1> factory;
     check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf()));
     check(factory->CreateDevice(dxgi.Get(),&device_));
+    device_->SetMaximumTextureMemory(4ull*1024*1024);
     check(device_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc));
     check(dc->CreateSolidColorBrush(D2D1::ColorF(1,1,1),&brush));
     check(DCompositionCreateDevice(dxgi.Get(),IID_PPV_ARGS(&comp)));
@@ -16,6 +18,13 @@ Renderer::Renderer() {
                               reinterpret_cast<IUnknown**>(write_.GetAddressOf())));
     check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic_)));
     dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+}
+void Renderer::releaseScratch() {
+    // Keep application-owned composition surfaces and icon bitmaps alive.
+    // Allow Direct2D and the display driver to discard their temporary allocations.
+    device_->ClearResources(0);
+    ComPtr<IDXGIDevice3> dxgi;
+    if (SUCCEEDED(gpu_.As(&dxgi))) dxgi->Trim();
 }
 Layer Renderer::layer(int w,int h,UINT dpi,const std::function<void()>& paint) {
     Layer layer;
@@ -109,15 +118,16 @@ void Renderer::icon(const Entry& e,D2D1_RECT_F dest) {
     if (inserted) {
         HICON h{};
         SHFILEINFOW info{};
-        if (!e.file.empty() && SHGetFileInfoW(e.file.c_str(),0,&info,sizeof(info),SHGFI_SYSICONINDEX)) {
-            ComPtr<IImageList> images;
-            if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE,IID_PPV_ARGS(&images))))
-                images->GetIcon(info.iIcon,ILD_TRANSPARENT,&h);
-        }
-        if (!h && !e.windows.empty()) {
+        if (!e.windows.empty()) {
             DWORD_PTR result{};
             if (SendMessageTimeoutW(e.windows.front(),WM_GETICON,ICON_BIG,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,35,&result) && result)
                 h = CopyIcon(reinterpret_cast<HICON>(result));
+        }
+        if (!h && !e.file.empty()) PrivateExtractIconsW(e.file.c_str(),0,96,96,&h,nullptr,1,0);
+        if (!h && !e.file.empty() && SHGetFileInfoW(e.file.c_str(),0,&info,sizeof(info),SHGFI_SYSICONINDEX)) {
+            ComPtr<IImageList> images;
+            if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE,IID_PPV_ARGS(&images))))
+                images->GetIcon(info.iIcon,ILD_TRANSPARENT,&h);
         }
         if (!h) h = CopyIcon(LoadIconW(nullptr,IDI_APPLICATION));
         ComPtr<IWICBitmap> bits;

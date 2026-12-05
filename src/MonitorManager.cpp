@@ -29,6 +29,7 @@ RECT relocateWork(const RECT& r, const RECT& old, const RECT& b) {
 
 bool coversMonitor(HWND h, const Monitor& m) {
     if (!h || IsIconic(h) || h == GetShellWindow() || h == GetDesktopWindow()) return false;
+    if (IsZoomed(h) && (GetWindowLongPtrW(h,GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
     wchar_t cls[64]{};
     GetClassNameW(h, cls, 64);
     if (!wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman") || wcsstr(cls,L"TrayWnd")) return false;
@@ -37,4 +38,12 @@ bool coversMonitor(HWND h, const Monitor& m) {
         !GetWindowRect(h, &r)) return false;
     return r.left <= m.bounds.left && r.top <= m.bounds.top &&
            r.right >= m.bounds.right && r.bottom >= m.bounds.bottom;
+}
+RECT restoreInsets(RECT current, const RECT& applied, const RECT& original) {
+    // Keep an edge that Explorer or another appbar changed during the session.
+    if (current.left==applied.left) current.left=original.left;
+    if (current.top==applied.top) current.top=original.top;
+    if (current.right==applied.right) current.right=original.right;
+    if (current.bottom==applied.bottom) current.bottom=original.bottom;
+    return current;
 }

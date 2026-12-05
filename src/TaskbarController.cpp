@@ -36,6 +36,7 @@ struct ShellSession {
     void apply() {
         auto screens = monitors();
         auto handles = bars();
+        bool workChanged=false;
         std::erase_if(windows, [](const Bar& b){ return !IsWindow(b.hwnd) || !isBar(b.hwnd); });
         for (auto& m : screens) {
             auto [it, fresh] = areas.try_emplace(m.device, WorkArea{m.bounds,m.work,m.work});
@@ -43,7 +44,7 @@ struct ShellSession {
             auto expected = relocateWork(a.applied, a.bounds, m.bounds);
             auto original = relocateWork(a.original, a.bounds, m.bounds);
             // Explorer may have re-established reservations after a mode change.
-            if (!fresh && !EqualRect(&m.work, &expected)) original = m.work;
+            if (!fresh) original=restoreInsets(m.work,expected,original);
             a = {m.bounds, original, m.work, !EqualRect(&original, &m.work)};
             RECT wanted = m.work;
             for (auto h : handles) {
@@ -61,6 +62,7 @@ struct ShellSession {
             }
             if (!EqualRect(&wanted, &m.work)) {
                 setWork(wanted);
+                workChanged=true;
                 a.applied = wanted;
                 a.changed = !EqualRect(&wanted,&a.original);
             }
@@ -68,6 +70,7 @@ struct ShellSession {
         std::erase_if(areas, [&](const auto& pair){
             return std::none_of(screens.begin(),screens.end(),[&](auto& m){return pair.first == m.device;});
         });
+        if (workChanged) SendNotifyMessageW(HWND_BROADCAST,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
     }
     ~ShellSession() noexcept {
         for (auto& b : windows) {
@@ -82,8 +85,9 @@ struct ShellSession {
                 auto& a = it->second;
                 RECT r = relocateWork(a.original,a.bounds,m.bounds);
                 RECT applied = relocateWork(a.applied,a.bounds,m.bounds);
-                if (EqualRect(&applied,&m.work))
-                    SystemParametersInfoW(SPI_SETWORKAREA,0,&r,0);
+                auto restore=restoreInsets(m.work,applied,r);
+                if (!EqualRect(&restore,&m.work))
+                    SystemParametersInfoW(SPI_SETWORKAREA,0,&restore,0);
             }
             SendNotifyMessageW(HWND_BROADCAST,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
         } catch (...) {}
@@ -91,16 +95,18 @@ struct ShellSession {
 };
 }
 
-int runRecovery(int argc, wchar_t** argv) {
-    if (argc != 6) return 2;
+int runRecovery(const wchar_t* handles) {
     HANDLE h[4]{};
     for (int i = 0; i < 4; ++i) {
         wchar_t* end{};
-        h[i] = reinterpret_cast<HANDLE>(_wcstoui64(argv[i+2], &end, 10));
+        if (*handles!=L' ') return 2;
+        const wchar_t* first=handles+1;
+        h[i] = reinterpret_cast<HANDLE>(_wcstoui64(first, &end, 10));
         DWORD flags{};
-        if (!end || *end || !GetHandleInformation(h[i],&flags) || !(flags & HANDLE_FLAG_INHERIT)) return 2;
+        if (end==first || !GetHandleInformation(h[i],&flags) || !(flags & HANDLE_FLAG_INHERIT)) return 2;
+        handles=end;
     }
-    if (!GetProcessId(h[0]) || GetProcessId(h[0]) == GetCurrentProcessId()) return 2;
+    if (*handles || !GetProcessId(h[0]) || GetProcessId(h[0]) == GetCurrentProcessId()) return 2;
     SetProcessShutdownParameters(0x100,0);
     ShellSession session;
     if (WaitForMultipleObjects(2,h,FALSE,0) != WAIT_TIMEOUT) return 0;
@@ -113,7 +119,7 @@ int runRecovery(int argc, wchar_t** argv) {
     }
 }
 
-void TaskbarController::start() {
+void TaskbarController::start(HANDLE singleton) {
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
     stop_.value = CreateEventW(&sa,TRUE,FALSE,nullptr);
     refresh_.value = CreateEventW(&sa,FALSE,FALSE,nullptr);
@@ -122,7 +128,10 @@ void TaskbarController::start() {
     require(stop_.value && refresh_.value && ready_.value);
     require(DuplicateHandle(GetCurrentProcess(),GetCurrentProcess(),GetCurrentProcess(),&parent.value,
                             SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,TRUE,0));
-    HANDLE inherit[]{parent.value,stop_.value,refresh_.value,ready_.value};
+    // Keep the session name alive through restoration, even if the UI is killed and relaunched.
+    Handle lock;
+    require(DuplicateHandle(GetCurrentProcess(),singleton,GetCurrentProcess(),&lock.value,SYNCHRONIZE,TRUE,0));
+    HANDLE inherit[]{parent.value,stop_.value,refresh_.value,ready_.value,lock.value};
     SIZE_T size{};
     InitializeProcThreadAttributeList(nullptr,1,0,&size);
     std::vector<BYTE> storage(size);
@@ -134,7 +143,7 @@ void TaskbarController::start() {
     require(UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),nullptr,nullptr));
     auto path = exeName();
     std::wstring cmd = L"\"" + path + L"\" --recover";
-    for (auto h : inherit) cmd += L" " + std::to_wstring(reinterpret_cast<uintptr_t>(h));
+    for (size_t i=0;i<4;++i) cmd += L" " + std::to_wstring(reinterpret_cast<uintptr_t>(inherit[i]));
     PROCESS_INFORMATION pi{};
     require(CreateProcessW(path.c_str(),cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT,
                            nullptr,nullptr,&si.StartupInfo,&pi));

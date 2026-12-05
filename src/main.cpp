@@ -78,6 +78,7 @@ class App {
         }
         auto fg=GetForegroundWindow();
         for (auto& o : overlays_) o->visibility(fg);
+        gpu_->releaseScratch();
         guard_.refresh();
     }
     void windows() {
@@ -148,7 +149,7 @@ class App {
         return DefWindowProcW(h,m,w,l);
     }
 public:
-    int run() {
+    int run(HANDLE singleton) {
         config_=Config::load();
         WNDCLASSW c{}; c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=hostClass;
         require(RegisterClassW(&c)!=0);
@@ -162,7 +163,7 @@ public:
         tracker_.start(h_);
         windows();screens(true);tray();clock();
         power_=RegisterPowerSettingNotification(h_,&GUID_BATTERY_PERCENTAGE_REMAINING,DEVICE_NOTIFY_WINDOW_HANDLE);
-        guard_.start(); restoreEvent=guard_.stopSignal();
+        guard_.start(singleton); restoreEvent=guard_.stopSignal();
         require(RegisterWaitForSingleObject(&guardWait_,guard_.process(),[](PVOID p,BOOLEAN){
             PostMessageW(static_cast<HWND>(p),WM_CLOSE,0,0);
         },h_,INFINITE,WT_EXECUTEONLYONCE));
@@ -201,6 +202,8 @@ int requestExit() {
 int selfTest() {
     RECT before{-1920,0,0,1080},work{-1920,0,0,1032},after{400,-1200,2400,0};
     RECT actual=relocateWork(work,before,after),expected{400,-1200,2400,-48};
+    RECT newToolbar{-1920,25,0,1080},merged=restoreInsets(newToolbar,before,work);
+    if (merged.top!=25 || merged.bottom!=1032) return 1;
     Spring s; s.start=1;s.goal=1.42f;
     if (!EqualRect(&actual,&expected) || px(38,144)!=57 || std::abs(s.at(0).first-1)>.0001 ||
         std::abs(s.at(1).first-s.goal)>.0001 || launchPath(L"relative.exe")) return 1;
@@ -208,16 +211,13 @@ int selfTest() {
     return list.empty() || std::count_if(list.begin(),list.end(),[](auto& m){return m.primary;})!=1 ? 2:0;
 }
 }
-int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
+int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR commandLine,int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    int argc{}; auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
-    if (!argv) return 1;
-    struct Args {wchar_t** p;~Args(){LocalFree(p);}} args{argv};
-    bool interactive=argc==1;
+    const std::wstring_view arg(commandLine);
+    bool interactive=arg.empty();
     try {
-        if (argc>1) {
-            std::wstring arg=argv[1];
-            if (arg==L"--recover") return runRecovery(argc,argv);
+        if (!interactive) {
+            if (arg.starts_with(L"--recover ")) return runRecovery(commandLine+9);
             if (arg==L"--quit") return requestExit();
             if (arg==L"--self-test") return selfTest();
             return 2;
@@ -231,7 +231,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         SetConsoleCtrlHandler(console,TRUE);
         SetUnhandledExceptionFilter(onCrash);
         App app;
-        return app.run();
+        return app.run(mutex.value);
     } catch (const std::exception& e) {
         if(interactive) MessageBoxA(nullptr,e.what(),"macOS-for-Windows",MB_OK|MB_ICONERROR);
         return 1;

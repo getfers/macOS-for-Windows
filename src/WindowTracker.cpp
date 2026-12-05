@@ -24,18 +24,24 @@ fs::path application(HWND h) {
 }
 }
 void CALLBACK WindowTracker::event(HWINEVENTHOOK, DWORD type, HWND h,LONG obj,LONG child,DWORD,DWORD) {
-    if (!h || child != CHILDID_SELF || (type >= EVENT_OBJECT_CREATE && obj != OBJID_WINDOW)) return;
+    auto* self=active_;
+    if (!self || !h || child != CHILDID_SELF || (type >= EVENT_OBJECT_CREATE && obj != OBJID_WINDOW)) return;
     if (type >= EVENT_OBJECT_CREATE && type != EVENT_OBJECT_DESTROY && GetAncestor(h,GA_ROOT) != h) return;
     if (type == EVENT_OBJECT_LOCATIONCHANGE && h != GetForegroundWindow()) return;
     if (type == EVENT_OBJECT_SHOW) {
         wchar_t cls[64]{};
         GetClassNameW(h,cls,64);
-        if (wcsstr(cls,L"TrayWnd")) PostMessageW(host_,msgGuard,0,0);
+        if (wcsstr(cls,L"TrayWnd")) PostMessageW(self->host_,msgGuard,0,0);
     }
-    if (!queued_) queued_ = PostMessageW(host_,msgWindows,0,0) != FALSE;
+    if (type==EVENT_OBJECT_DESTROY && !self->known_.contains(h) && !self->changed_.contains(h)) return;
+    try {
+        if (type!=EVENT_OBJECT_LOCATIONCHANGE) self->changed_.insert(h);
+        if (!self->queued_) self->queued_=PostMessageW(self->host_,msgWindows,0,0)!=FALSE;
+    } catch (...) { PostMessageW(self->host_,WM_CLOSE,0,0); }
 }
 void WindowTracker::start(HWND host) {
     host_ = host;
+    active_=this;
     for (DWORD id : {EVENT_OBJECT_CREATE,EVENT_OBJECT_DESTROY,EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,
                      EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND,
                      EVENT_OBJECT_NAMECHANGE,EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_CLOAKED,EVENT_OBJECT_UNCLOAKED}) {
@@ -46,27 +52,34 @@ void WindowTracker::start(HWND host) {
 }
 WindowTracker::~WindowTracker() {
     for (auto hook : hooks_) UnhookWinEvent(hook);
-    host_ = nullptr;
+    active_=nullptr;
 }
 std::vector<Entry> WindowTracker::collect(const std::vector<fs::path>& pins) {
     queued_ = false;
+    if (!initialized_) {
+        require(EnumWindows([](HWND h,LPARAM p)->BOOL {
+            try { reinterpret_cast<WindowTracker*>(p)->changed_.insert(h); return TRUE; }
+            catch (...) { SetLastError(ERROR_OUTOFMEMORY); return FALSE; }
+        },reinterpret_cast<LPARAM>(this)));
+        initialized_=true;
+    }
+    for (auto h:changed_) {
+        if (!eligible(h)) { known_.erase(h); continue; }
+        DWORD pid{}; GetWindowThreadProcessId(h,&pid);
+        auto [it,added]=known_.try_emplace(h);
+        auto& row=it->second;
+        if (added || row.pid!=pid) {row.pid=pid;row.file=application(h);}
+        wchar_t name[1024]{};
+        GetWindowTextW(h,name,ARRAYSIZE(name));row.title=name;
+    }
+    changed_.clear();
     std::vector<Entry> list;
     for (const auto& p : pins) list.push_back({p,p.stem().wstring(),{},true});
-    struct Context { std::vector<Entry>& list; std::exception_ptr error; } ctx{list,{}};
-    EnumWindows([](HWND h,LPARAM p)->BOOL {
-        auto& ctx = *reinterpret_cast<Context*>(p);
-        try {
-            if (!eligible(h)) return TRUE;
-            auto path = application(h);
-            wchar_t name[1024]{};
-            GetWindowTextW(h,name,ARRAYSIZE(name));
-            auto i = std::find_if(ctx.list.begin(),ctx.list.end(),[&](auto& e){return !path.empty() && samePath(e.file,path);});
-            if (i == ctx.list.end()) ctx.list.push_back({path,name,{h},false});
-            else { if (i->windows.empty()) i->title = name; i->windows.push_back(h); }
-            return TRUE;
-        } catch (...) { ctx.error=std::current_exception(); return FALSE; }
-    },reinterpret_cast<LPARAM>(&ctx));
-    if (ctx.error) std::rethrow_exception(ctx.error);
+    for (const auto& [h,row]:known_) {
+        auto i=std::find_if(list.begin(),list.end(),[&](auto& e){return !row.file.empty() && samePath(e.file,row.file);});
+        if (i==list.end()) list.push_back({row.file,row.title,{h},false});
+        else {if(i->windows.empty()) i->title=row.title;i->windows.push_back(h);}
+    }
     std::stable_sort(list.begin()+static_cast<ptrdiff_t>(pins.size()),list.end(),[](auto& a,auto& b) {
         return a.file == b.file ? a.title < b.title : a.file < b.file;
     });

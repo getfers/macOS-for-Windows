@@ -21,7 +21,9 @@ target_compile_definitions(macOS-for-Windows PRIVATE UNICODE _UNICODE NOMINMAX W
 target_compile_options(macOS-for-Windows PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/EHsc;/permissive-;/utf-8;/bigobj>")
 target_link_libraries(macOS-for-Windows PRIVATE nlohmann_json::nlohmann_json
   d3d11 dxgi d2d1 dcomp dwrite dwmapi windowscodecs shcore shell32 shlwapi
-  comctl32 ole32 uuid user32 gdi32 powrprof windowsapp)
+  comctl32 ole32 uuid user32 gdi32 powrprof windowsapp delayimp)
+target_link_options(macOS-for-Windows PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:d2d1.dll
+  /DELAYLOAD:dcomp.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:shell32.dll)
 install(TARGETS macOS-for-Windows RUNTIME DESTINATION ".")
 enable_testing()
 add_test(NAME NativeChecks COMMAND macOS-for-Windows --self-test)
@@ -40,6 +42,7 @@ set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS [=[
   MessageBox MB_YESNO|MB_DEFBUTTON2 "Start macOS-for-Windows at sign-in for all users?" /SD IDNO IDNO skipStartup
   SetRegView 64
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows" '"$INSTDIR\macOS-for-Windows.exe"'
+  SetRegView lastused
   skipStartup:
 ]=])
 set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS [=[
@@ -52,5 +55,6 @@ set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS [=[
     Abort
   SetRegView 64
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows"
+  SetRegView lastused
 ]=])
 include(CPack)

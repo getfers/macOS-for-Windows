@@ -41,6 +41,14 @@ jobs:
           if ($p.ExitCode) { throw 'Installed executable failed' }
           $p = Start-Process "$dir/Uninstall.exe" -ArgumentList "/S _?=$dir" -Wait -PassThru -WindowStyle Hidden
           if ($p.ExitCode -or (Test-Path "$dir/macOS-for-Windows.exe")) { throw 'Uninstall failed' }
+          foreach ($view in 'Registry32','Registry64') {
+            $reg = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine',$view)
+            try {
+              if ($reg.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\macOS-for-Windows')) {
+                throw "Uninstall registration remained in $view"
+              }
+            } finally { $reg.Dispose() }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: macOS-for-Windows-x64

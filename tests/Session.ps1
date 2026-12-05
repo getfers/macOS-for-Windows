@@ -25,8 +25,23 @@ public static class ShellSnapshot {
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr p,IntPtr prev,string cls,string title);
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32")] static extern int GetWindowThreadProcessId(IntPtr hwnd,out int pid);
+    [DllImport("user32")] static extern bool PostMessageW(IntPtr hwnd,uint msg,UIntPtr wParam,IntPtr lParam);
+    [DllImport("user32")] static extern int GetWindowRgn(IntPtr hwnd,IntPtr region);
+    [DllImport("gdi32")] static extern IntPtr CreateRectRgn(int x,int y,int r,int b);
+    [DllImport("gdi32")] static extern int GetRgnBox(IntPtr region,out Rect bounds);
+    [DllImport("gdi32")] static extern bool DeleteObject(IntPtr handle);
     [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpi);
     [DllImport("shcore")] static extern int GetDpiForMonitor(IntPtr m,int type,out uint x,out uint y);
+    [StructLayout(LayoutKind.Sequential)] struct Counters {
+        public uint Size,Faults;
+        public UIntPtr PeakWS,WS,PeakPaged,Paged,PeakNonPaged,NonPaged,Pagefile,PeakPagefile,Private,PrivateWS;
+        public ulong SharedCommit;
+    }
+    [DllImport("psapi")] static extern bool GetProcessMemoryInfo(IntPtr process,out Counters info,uint size);
+    public static long PrivateResident(IntPtr process) {
+        Counters c;
+        return GetProcessMemoryInfo(process,out c,(uint)Marshal.SizeOf(typeof(Counters))) ? (long)c.PrivateWS.ToUInt64() : -1;
+    }
     public static string[] Displays() {
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -57,6 +72,25 @@ public static class ShellSnapshot {
         }
         return count;
     }
+    public static IntPtr Island(int pid) {
+        IntPtr h=IntPtr.Zero;
+        while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Dynamic Island"))!=IntPtr.Zero) {
+            int owner; GetWindowThreadProcessId(h,out owner); if(owner==pid) return h;
+        }
+        return IntPtr.Zero;
+    }
+    public static int InputWidth(IntPtr hwnd) {
+        IntPtr region=CreateRectRgn(0,0,0,0);
+        try {
+            Rect box;
+            if(GetWindowRgn(hwnd,region)==0 || GetRgnBox(region,out box)==0) return 0;
+            return box.R-box.L;
+        } finally { DeleteObject(region); }
+    }
+    public static void ClickHeader(IntPtr hwnd) {
+        if(!PostMessageW(hwnd,0x0202,UIntPtr.Zero,new IntPtr((10<<16)|100)))
+            throw new Exception("Could not send header click");
+    }
 }
 '@
 function Wait-Until([scriptblock]$Condition, [string]$Failure) {
@@ -83,17 +117,32 @@ foreach ($mode in 'graceful','forced') {
         } 'Widgets or taskbar recovery did not become ready.'
         $session = @(Get-Process -Name 'macOS-for-Windows' | Where-Object SessionId -eq $ui.SessionId)
         if ($session.Count -ne 2) { throw 'Expected a UI and one recovery process.' }
-        $cpuBefore = @($session | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds })
+        [ShellSnapshot]::Displays()
+        $island = [ShellSnapshot]::Island($ui.Id)
+        $compact = [ShellSnapshot]::InputWidth($island)
+        if ($compact -le 0) { throw 'Island has no input region.' }
+        [ShellSnapshot]::ClickHeader($island)
+        Wait-Until { [ShellSnapshot]::InputWidth($island) -gt $compact } 'Island did not expand.'
+        [ShellSnapshot]::ClickHeader($island)
+        Wait-Until { [ShellSnapshot]::InputWidth($island) -eq $compact } 'Island did not collapse.'
+        Start-Sleep -Seconds 4
+        $cpuBefore = @($session | ForEach-Object { $_.Refresh(); $_.TotalProcessorTime.TotalMilliseconds })
         $interval = [Diagnostics.Stopwatch]::StartNew()
-        Start-Sleep -Seconds 3
+        Start-Sleep -Seconds 8
         $totalCpu = 0.0
         $ws = 0L
+        $privateWs = 0L
         for ($i=0; $i -lt $session.Count; $i++) {
             $session[$i].Refresh()
             $totalCpu += $session[$i].TotalProcessorTime.TotalMilliseconds - $cpuBefore[$i]
             $ws += $session[$i].WorkingSet64
+            $resident = [ShellSnapshot]::PrivateResident($session[$i].Handle)
+            if ($resident -lt 0) { throw 'Working-set query failed.' }
+            $privateWs += $resident
+            '  PID {0}: {1:N1} MiB working set; {2:N1} MiB private commit' -f $session[$i].Id,($session[$i].WorkingSet64/1MB),($session[$i].PrivateMemorySize64/1MB)
         }
         '{0} mode, {1:N1} MiB summed working set, {2:N2}% of one CPU during {3:N1}s' -f $mode,($ws/1MB),(100*$totalCpu/$interval.Elapsed.TotalMilliseconds),$interval.Elapsed.TotalSeconds
+        'Combined private working set: {0:N1} MiB' -f ($privateWs/1MB)
         if ($mode -eq 'forced') { $ui.Kill() }
         else {
             $quit = Start-Process -FilePath $binary -ArgumentList '--quit' -WindowStyle Hidden -PassThru

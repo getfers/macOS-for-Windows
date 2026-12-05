@@ -37,5 +37,6 @@ public:
     ComPtr<ID2D1Bitmap1> artwork(const std::vector<BYTE>&);
     enum Axis { both, horizontal, vertical };
     void animate(IDCompositionScaleTransform*,Spring&,float target,Axis axis=both);
+    void releaseScratch();
     void commit(){check(comp->Commit());}
 };

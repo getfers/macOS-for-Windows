@@ -73,6 +73,20 @@ The native self-test checks signed monitor coordinates, work-area remapping, DPI
 
 On an interactive Windows 11 desktop, verify mixed-DPI displays, a display disconnect, fullscreen enter/leave, pin/drop/reload and supported media-player controls. Compare all monitors' taskbar visibility and work areas before launch and after both graceful and forced UI-process exit. A hosted build cannot establish physical refresh cadence, the visual result of acrylic or a working-set ceiling on another GPU.
 
+To run the interactive regression check, close any running instance, leave the pointer away from the widgets, and run the following command. The script starts two short sessions on your current desktop. It checks the number of Docks, expands and collapses the Island, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases.
+
+```powershell
+./tests/Session.ps1 -Executable ./build/Release/macOS-for-Windows.exe
+```
+
+### Measurements on the development desktop
+
+Two 1920 × 1080 displays ran at 96 DPI, with the secondary display at negative X. Both taskbars disappeared and both work areas grew by 48 physical pixels. Taskbar visibility and both work rectangles matched the original snapshots after graceful exit and forced termination of the UI process. The Island expanded and collapsed in both sessions.
+
+The two processes used a combined private working set of 17.3 MiB. Their summed full working sets were 72.4–72.5 MiB, including shared pages. **The 50 MB total working-set target was exceeded on this machine.** Over two eight-second samples after startup, CPU time was 0.98–2.14% of one logical processor (about 0.06–0.13% of this 16-processor system).
+
+On the 165 Hz primary display, a DXGI Desktop Duplication probe compared the Island's pixel rectangle across four open/close transitions. It observed 65–66 distinct images per transition, with median intervals of 6.06–6.27 ms. This measures visible updates on that display. Mixed physical DPI and live hot-plug remain hardware verification items.
+
 ## Source layout
 
 | Module | Responsibility |
