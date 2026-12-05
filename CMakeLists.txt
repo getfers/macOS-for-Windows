@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.20)
+project(macOS-for-Windows VERSION 1.0.0 LANGUAGES CXX)
+if(NOT WIN32 OR NOT MSVC)
+  message(FATAL_ERROR "Configure on Windows with MSVC.")
+endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+include(FetchContent)
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(nlohmann_json
+  GIT_REPOSITORY https://github.com/nlohmann/json.git
+  GIT_TAG 9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03)
+FetchContent_MakeAvailable(nlohmann_json)
+enable_language(RC)
+configure_file(src/Version.rc.in Version.rc @ONLY)
+add_executable(macOS-for-Windows WIN32
+  src/main.cpp src/MonitorManager.cpp src/TaskbarController.cpp src/WindowTracker.cpp
+  src/Renderer.cpp src/Overlay.cpp src/Media.cpp src/Config.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/Version.rc")
+target_compile_features(macOS-for-Windows PRIVATE cxx_std_20)
+target_compile_definitions(macOS-for-Windows PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
+  _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(macOS-for-Windows PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/EHsc;/permissive-;/utf-8;/bigobj>")
+target_link_libraries(macOS-for-Windows PRIVATE nlohmann_json::nlohmann_json
+  d3d11 dxgi d2d1 dcomp dwrite dwmapi windowscodecs shcore shell32 shlwapi
+  comctl32 ole32 uuid user32 gdi32 powrprof windowsapp)
+install(TARGETS macOS-for-Windows RUNTIME DESTINATION ".")
+enable_testing()
+add_test(NAME NativeChecks COMMAND macOS-for-Windows --self-test)
+set(CPACK_GENERATOR NSIS)
+set(CPACK_VERBATIM_VARIABLES TRUE)
+set(CPACK_PACKAGE_NAME "macOS-for-Windows")
+set(CPACK_PACKAGE_VENDOR "macOS-for-Windows")
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "macOS-for-Windows")
+set(CPACK_PACKAGE_FILE_NAME "macOS-for-Windows-Setup")
+set(CPACK_NSIS_INSTALL_ROOT "$PROGRAMFILES64")
+set(CPACK_NSIS_DISPLAY_NAME "macOS-for-Windows")
+set(CPACK_NSIS_EXECUTABLES_DIRECTORY ".")
+set(CPACK_PACKAGE_EXECUTABLES "macOS-for-Windows" "macOS-for-Windows")
+set(CPACK_RESOURCE_FILE_LICENSE "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT")
+set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS [=[
+  MessageBox MB_YESNO|MB_DEFBUTTON2 "Start macOS-for-Windows at sign-in for all users?" /SD IDNO IDNO skipStartup
+  SetRegView 64
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows" '"$INSTDIR\macOS-for-Windows.exe"'
+  skipStartup:
+]=])
+set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS [=[
+  ClearErrors
+  ExecWait '"$INSTDIR\macOS-for-Windows.exe" --quit' $0
+  IfErrors closeFailed
+  StrCmp $0 0 +3
+  closeFailed:
+    MessageBox MB_ICONSTOP "Close macOS-for-Windows before uninstalling." /SD IDOK
+    Abort
+  SetRegView 64
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows"
+]=])
+include(CPack)

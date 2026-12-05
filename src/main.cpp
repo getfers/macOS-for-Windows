@@ -1,0 +1,239 @@
+#include "Config.h"
+#include "Overlay.h"
+#include "TaskbarController.h"
+#include <dbt.h>
+#include <powersetting.h>
+#include <cstdlib>
+
+namespace {
+std::atomic<HANDLE> restoreEvent{};
+std::atomic<HWND> mainWindow{};
+void restore() noexcept {if (auto h=restoreEvent.load()) SetEvent(h);}
+BOOL WINAPI console(DWORD type) {
+    if (type==CTRL_C_EVENT || type==CTRL_BREAK_EVENT || type==CTRL_CLOSE_EVENT ||
+        type==CTRL_SHUTDOWN_EVENT || type==CTRL_LOGOFF_EVENT) {
+        restore(); if (auto h=mainWindow.load()) PostMessageW(h,WM_CLOSE,0,0);
+        return TRUE;
+    }
+    return FALSE;
+}
+LONG WINAPI onCrash(EXCEPTION_POINTERS*) {restore();return EXCEPTION_EXECUTE_HANDLER;}
+class App {
+    HWND h_{};
+    bool added_{}, hotkey_{}, menu_{}, deferredDisplays_{}, recovering_{};
+    UINT taskbarCreated_{RegisterWindowMessageW(L"TaskbarCreated")};
+    HPOWERNOTIFY power_{};
+    HANDLE guardWait_{};
+    Config config_;
+    std::vector<Monitor> layout_;
+    std::unique_ptr<Renderer> gpu_;
+    std::vector<Entry> entries_;
+    std::vector<std::unique_ptr<Overlay>> overlays_;
+    std::unique_ptr<Media> media_;
+    WindowTracker tracker_;
+    TaskbarController guard_;
+
+    void tray() {
+        NOTIFYICONDATAW ni{sizeof(ni)}; ni.hWnd=h_; ni.uID=1;
+        ni.uFlags=NIF_ICON|NIF_TIP|NIF_MESSAGE; ni.uCallbackMessage=msgTray;
+        ni.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
+        wcscpy_s(ni.szTip,L"macOS-for-Windows");
+        added_=Shell_NotifyIconW(NIM_ADD,&ni)!=FALSE;
+    }
+    void trayMenu() {
+        POINT p{};GetCursorPos(&p);
+        HMENU menu=CreatePopupMenu();if (!menu) return;
+        AppendMenuW(menu,MF_STRING,openConfig,L"Open configuration folder");
+        AppendMenuW(menu,MF_STRING,reloadConfig,L"Reload configuration");
+        AppendMenuW(menu,MF_STRING,exitApp,L"Exit");
+        SetForegroundWindow(h_);
+        auto id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,h_,nullptr);
+        DestroyMenu(menu);
+        if (id) PostMessageW(h_,WM_COMMAND,id,0);
+    }
+    void pin(const fs::path& p,bool add) {
+        Config next=config_;
+        auto pos=std::find_if(next.pins.begin(),next.pins.end(),[&](auto& f){return samePath(p,f);});
+        if (add && pos==next.pins.end()) next.pins.push_back(p);
+        else if (!add && pos!=next.pins.end()) next.pins.erase(pos);
+        else return;
+        try {next.save();config_=std::move(next);PostMessageW(h_,msgWindows,0,0);}
+        catch (...) {MessageBoxW(h_,L"Could not save config.json.",L"macOS-for-Windows",MB_ICONERROR);}
+    }
+    void screens(bool force=false) {
+        auto screens=monitors();
+        bool same=screens.size()==layout_.size() && std::equal(screens.begin(),screens.end(),layout_.begin(),[](auto& a,auto& b){
+            return a.device==b.device && EqualRect(&a.bounds,&b.bounds) && a.dpi==b.dpi && a.primary==b.primary;
+        });
+        if (same && !force) return;
+        overlays_.clear();layout_=std::move(screens);
+        Actions actions{h_,[this](auto& p,bool a){pin(p,a);},[this](MediaCommand c){media_->command(c);}};
+        for (auto& m : layout_) {
+            auto dock=std::make_unique<Overlay>(*gpu_,m,false,actions);
+            dock->updateApps(entries_);overlays_.push_back(std::move(dock));
+            if (m.primary || config_.islandOnAll) {
+                auto island=std::make_unique<Overlay>(*gpu_,m,true,actions);
+                island->updateMedia(media_->snapshot());overlays_.push_back(std::move(island));
+            }
+        }
+        auto fg=GetForegroundWindow();
+        for (auto& o : overlays_) o->visibility(fg);
+        guard_.refresh();
+    }
+    void windows() {
+        entries_=tracker_.collect(config_.pins);
+        gpu_->prune(entries_);
+        auto fg=GetForegroundWindow();
+        for (auto& o : overlays_) {o->updateApps(entries_);o->visibility(fg);}
+    }
+    void clock() {
+        KillTimer(h_,1);
+        for (auto& o : overlays_) o->clock();
+        SYSTEMTIME t{};GetLocalTime(&t);
+        SetTimer(h_,1,60000-(t.wSecond*1000+t.wMilliseconds),nullptr);
+    }
+    LRESULT message(UINT msg,WPARAM w,LPARAM l) {
+        if (msg==taskbarCreated_) {tray();guard_.refresh();return 0;}
+        switch(msg) {
+        case WM_COMMAND:
+            if (LOWORD(w)==exitApp) PostMessageW(h_,WM_CLOSE,0,0);
+            if (LOWORD(w)==openConfig) ShellExecuteW(nullptr,L"open",Config::directory().c_str(),nullptr,nullptr,SW_SHOW);
+            if (LOWORD(w)==reloadConfig) {
+                try {config_=Config::load();}
+                catch (...) {MessageBoxW(h_,L"Check the JSON syntax and field types in config.json.",L"Reload failed",MB_ICONERROR);return 0;}
+                windows();screens(true);
+            }
+            return 0;
+        case msgWindows:if (gpu_) windows();return 0;
+        case WM_DPICHANGED:case WM_DISPLAYCHANGE:case msgDisplays:
+            if (menu_) deferredDisplays_=true;
+            else if (media_ && gpu_) screens();
+            return 0;
+        case WM_ENTERMENULOOP:menu_=true;return 0;
+        case WM_EXITMENULOOP:
+            menu_=false;
+            if(deferredDisplays_) {deferredDisplays_=false;PostMessageW(h_,msgDisplays,0,0);}
+            return 0;
+        case msgGuard:guard_.refresh();return 0;
+        case msgMedia:if (media_) for(auto& o:overlays_) o->updateMedia(media_->snapshot());return 0;
+        case WM_TIMER:if(w==1) clock();return 0;
+        case WM_TIMECHANGE:case WM_POWERBROADCAST:if (media_) clock();return TRUE;
+        case WM_QUERYENDSESSION:return TRUE;
+        case WM_ENDSESSION:if (w) {restore();PostQuitMessage(0);}return 0;
+        case WM_CLOSE:restore();PostQuitMessage(0);return 0;
+        case WM_HOTKEY:if(w==1) PostMessageW(h_,WM_CLOSE,0,0);return 0;
+        case msgTray:
+            if(l==WM_RBUTTONUP || l==WM_CONTEXTMENU || l==WM_LBUTTONUP) trayMenu();
+            return 0;
+        case msgFailure:{
+            if (recovering_ || menu_) {restore();PostQuitMessage(2);return 0;}
+            recovering_=true;
+            overlays_.clear();gpu_.reset();gpu_=std::make_unique<Renderer>();screens(true);
+            recovering_=false; return 0;
+        }
+        }
+        return DefWindowProcW(h_,msg,w,l);
+    }
+    static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l) {
+        auto app=reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        if (m==WM_NCCREATE) {
+            app=static_cast<App*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
+            app->h_=h;SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(app));
+        }
+        if (app) try {return app->message(m,w,l);} catch (...) {
+            if (m==msgFailure) {restore();PostQuitMessage(2);}
+            else PostMessageW(h,msgFailure,0,0);
+            return 0;
+        }
+        return DefWindowProcW(h,m,w,l);
+    }
+public:
+    int run() {
+        config_=Config::load();
+        WNDCLASSW c{}; c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=hostClass;
+        require(RegisterClassW(&c)!=0);
+        require(CreateWindowExW(WS_EX_TOOLWINDOW,hostClass,L"macOS-for-Windows session",WS_POPUP,
+                0,0,0,0,nullptr,nullptr,c.hInstance,this)!=nullptr);
+        hotkey_=RegisterHotKey(h_,1,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,'Q')!=FALSE;
+        if (!hotkey_) throw std::runtime_error("Ctrl+Shift+Q is already registered. Close the other hotkey owner and retry.");
+        mainWindow=h_;
+        gpu_=std::make_unique<Renderer>();
+        media_=std::make_unique<Media>(h_);
+        tracker_.start(h_);
+        windows();screens(true);tray();clock();
+        power_=RegisterPowerSettingNotification(h_,&GUID_BATTERY_PERCENTAGE_REMAINING,DEVICE_NOTIFY_WINDOW_HANDLE);
+        guard_.start(); restoreEvent=guard_.stopSignal();
+        require(RegisterWaitForSingleObject(&guardWait_,guard_.process(),[](PVOID p,BOOLEAN){
+            PostMessageW(static_cast<HWND>(p),WM_CLOSE,0,0);
+        },h_,INFINITE,WT_EXECUTEONLYONCE));
+        MSG msg{};
+        int r;
+        while ((r=GetMessageW(&msg,nullptr,0,0))>0) {TranslateMessage(&msg);DispatchMessageW(&msg);}
+        return r<0?1:static_cast<int>(msg.wParam);
+    }
+    ~App() {
+        guard_.stop();
+        if (guardWait_) UnregisterWaitEx(guardWait_,INVALID_HANDLE_VALUE);
+        restoreEvent=nullptr;mainWindow=nullptr;
+        overlays_.clear();
+        if (power_) UnregisterPowerSettingNotification(power_);
+        if (hotkey_) UnregisterHotKey(h_,1);
+        if (added_) {NOTIFYICONDATAW ni{sizeof(ni)};ni.hWnd=h_;ni.uID=1;Shell_NotifyIconW(NIM_DELETE,&ni);}
+        media_.reset();
+        if (h_) DestroyWindow(h_);
+    }
+};
+int requestExit() {
+    HWND h=FindWindowW(hostClass,nullptr);
+    if (!h) {
+        Handle mutex(OpenMutexW(SYNCHRONIZE,FALSE,singleName));
+        return mutex.value?2:0;
+    }
+    DWORD pid{}; GetWindowThreadProcessId(h,&pid);
+    Handle process(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));
+    if (!process.value) return 2;
+    wchar_t cmd[32768]{}; DWORD len=ARRAYSIZE(cmd);
+    if (!QueryFullProcessImageNameW(process.value,0,cmd,&len) ||
+        !samePath(fs::path(cmd).filename(),fs::path(exeName()).filename())) return 2;
+    if (!PostMessageW(h,WM_CLOSE,0,0)) return 2;
+    return WaitForSingleObject(process.value,15000)==WAIT_OBJECT_0?0:2;
+}
+int selfTest() {
+    RECT before{-1920,0,0,1080},work{-1920,0,0,1032},after{400,-1200,2400,0};
+    RECT actual=relocateWork(work,before,after),expected{400,-1200,2400,-48};
+    Spring s; s.start=1;s.goal=1.42f;
+    if (!EqualRect(&actual,&expected) || px(38,144)!=57 || std::abs(s.at(0).first-1)>.0001 ||
+        std::abs(s.at(1).first-s.goal)>.0001 || launchPath(L"relative.exe")) return 1;
+    auto list=monitors();
+    return list.empty() || std::count_if(list.begin(),list.end(),[](auto& m){return m.primary;})!=1 ? 2:0;
+}
+}
+int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    int argc{}; auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if (!argv) return 1;
+    struct Args {wchar_t** p;~Args(){LocalFree(p);}} args{argv};
+    bool interactive=argc==1;
+    try {
+        if (argc>1) {
+            std::wstring arg=argv[1];
+            if (arg==L"--recover") return runRecovery(argc,argv);
+            if (arg==L"--quit") return requestExit();
+            if (arg==L"--self-test") return selfTest();
+            return 2;
+        }
+        Handle mutex(CreateMutexW(nullptr,FALSE,singleName));
+        if (!mutex.value) return 1;
+        if (GetLastError()==ERROR_ALREADY_EXISTS) return 0;
+        check(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
+        struct Com {~Com(){CoUninitialize();}} com;
+        std::atexit(restore);
+        SetConsoleCtrlHandler(console,TRUE);
+        SetUnhandledExceptionFilter(onCrash);
+        App app;
+        return app.run();
+    } catch (const std::exception& e) {
+        if(interactive) MessageBoxA(nullptr,e.what(),"macOS-for-Windows",MB_OK|MB_ICONERROR);
+        return 1;
+    } catch (...) {return 1;}
+}

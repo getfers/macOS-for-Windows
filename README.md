@@ -1,0 +1,85 @@
+# macOS-for-Windows
+
+A native x64 desktop overlay for Windows 11. Each display has its own floating Dock. The primary display also has a Dynamic Island for time, power and system media controls. Both widgets follow the scale and position of their display, including displays to the left of the primary screen.
+
+## Run
+
+Download `macOS-for-Windows.exe` from [Releases](https://github.com/getfers/macOS-for-Windows/releases) and launch it as your desktop user. The portable EXE contains the C++ runtime. A hardware D3D11 device and the Windows desktop compositor are required.
+
+For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup creates Start menu shortcuts and offers an optional sign-in launch for all users. Silent setup leaves this option off on a fresh install. The uninstaller requests a graceful exit before removing the executable. Close other users' sessions of the program before uninstalling a shared installation.
+
+**Exit with Ctrl + Shift + Q.** The Dock, Island and notification icon also have an **Exit** command. The Dock menu remains accessible while Explorer's notification area is hidden. Startup checks that the emergency hotkey is available before changing Explorer.
+
+## Controls
+
+| Gesture | Result |
+| --- | --- |
+| Hover over a Dock icon | Magnify the icon and its neighbours |
+| Click an icon | Activate its first window, or launch a pinned executable |
+| Right-click an icon | Select a window, pin or unpin the application |
+| Drop an EXE or an application shortcut onto a Dock | Pin its executable on all Docks |
+| Scroll a crowded Dock | Page through the applications that fit on that monitor |
+| Hover over the Island | Expand the current track and playback controls |
+| Click the Island header | Keep the Island open, or collapse it |
+| Click − or + | Change the default multimedia output volume by five percentage points |
+
+The Dock groups windows by executable path. Dots identify groups with open windows. Foreground fullscreen windows hide the widgets on the displays they cover. A media player must publish a Windows system media session to provide metadata, artwork or transport controls. The compact battery field shows AC on a desktop without a reported battery percentage.
+
+## Configuration
+
+The first launch creates `%APPDATA%\macOS-for-Windows\config.json`. Use **Open configuration folder**, edit the UTF-8 file and choose **Reload configuration**. A malformed file leaves the current configuration active. Pin changes use a temporary file and an atomic replacement. Missing executables stay in the list so a disconnected drive can be reattached.
+
+```json
+{
+  "islandOnAllMonitors": false,
+  "pinned": ["C:\\Windows\\explorer.exe"]
+}
+```
+
+A dropped shortcut contributes its executable path. Shortcut arguments and working directories are outside the pin format.
+
+## Rendering and idle work
+
+One D3D11 hardware device backs Direct2D, DirectWrite and DirectComposition across all overlays. Shell icons and thumbnails are decoded through WIC. Each visible Dock icon has a retained composition visual. Pointer movement retargets a damped spring, which DirectComposition evaluates between input events. The application has no continuous render loop. The UI thread waits in `GetMessageW`. The clock schedules its next minute boundary. Playback, battery, cursor and desktop events trigger the other updates.
+
+DWM acrylic depends on Windows transparency settings and compositor support. A translucent rounded fill remains available when the backdrop is unavailable. RAM below 50 MB and 60/120+ Hz presentation are performance targets. Driver memory, DPI, icon count, active windows and display refresh rate affect measurements. For a useful idle baseline, report both processes' working sets, the measurement interval and the monitor configuration. Measure animation cadence on the compositor with a graphics trace.
+
+## Session recovery
+
+The UI starts a second instance of the same executable in recovery mode. Only that instance changes Explorer. It snapshots taskbar visibility and work areas, watches an inherited process handle and restores the shell on exit. Work-area writes are session-only. An already-hidden taskbar stays hidden. Explorer restarts and display changes trigger a refresh. Recovery remaps saved work-area insets to the current bounds of displays still connected.
+
+A normal exit wakes the helper and waits for restoration. If Task Manager terminates the **UI process alone**, the process handle signals independently of destructors, exception handlers or the message loop. Both processes exit after restoration. There is no Windows service or scheduled task. An explicit installer sign-in option and the JSON preferences are persistent by design.
+
+Windows cannot give an application a final callback after forced termination. Ending the entire process tree, killing the recovery process, sudden power loss or a hung Explorer can prevent or delay restoration. The shell's own work-area recalculation can also race another appbar. Recovery is asynchronous. Details are documented in [Microsoft's process termination reference](https://learn.microsoft.com/en-us/windows/win32/procthread/terminating-a-process) and [SystemParametersInfoW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow).
+
+## Build and package
+
+Use Visual Studio 2022 or newer with Desktop development with C++, a recent Windows 11 SDK with C++/WinRT, Git, CMake 3.20+ and NSIS 3. The first configure fetches a pinned commit of nlohmann/json 3.11.3. An offline checkout can be supplied with `-DFETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON=<path>`.
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+Push-Location build
+cpack -G NSIS -C Release
+Pop-Location
+```
+
+Outputs are `build/Release/macOS-for-Windows.exe` and `build/macOS-for-Windows-Setup.exe`. The application uses the static MSVC runtime in Release. The installer and portable binary are unsigned.
+
+## Verification
+
+The native self-test checks signed monitor coordinates, work-area remapping, DPI conversion, spring endpoints, pin validation and display enumeration. The Windows GitHub Actions workflow runs it against the build and installed copy, exercises silent installation and uninstallation and uploads both binaries. A successful tag build publishes a [GitHub Release](https://github.com/getfers/macOS-for-Windows/releases). Build logs are available in [Actions](https://github.com/getfers/macOS-for-Windows/actions/workflows/build.yml).
+
+On an interactive Windows 11 desktop, verify mixed-DPI displays, a display disconnect, fullscreen enter/leave, pin/drop/reload and supported media-player controls. Compare all monitors' taskbar visibility and work areas before launch and after both graceful and forced UI-process exit. A hosted build cannot establish physical refresh cadence, the visual result of acrylic or a working-set ceiling on another GPU.
+
+## Source layout
+
+| Module | Responsibility |
+| --- | --- |
+| MonitorManager | Monitor bounds, work areas, effective DPI and fullscreen detection |
+| TaskbarController | Recovery handshake, taskbar visibility and work-area restoration |
+| WindowTracker | Out-of-context WinEvents, window filtering and grouping |
+| Renderer / Overlay | Device resources, cached icons, compositor animations, widgets and hit testing |
+| Media | Event-driven C++/WinRT media sessions, bounded artwork reads and endpoint volume |
+| Config / main | Preferences, tray, hotkey, display reconciliation and process lifetime |
