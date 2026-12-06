@@ -1,5 +1,6 @@
 #include "Launcher.h"
 #include "Glass.h"
+#include "FrameClock.h"
 #include <shobjidl.h>
 #include <propkey.h>
 #include <set>
@@ -79,18 +80,21 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
         check(renderer_.comp->CreateVisual(&root_));
         check(target_->SetRoot(root_.Get()));
     }
-    closing_=false;KillTimer(window_,1);
+    closing_=false;
     enumerate();query_.clear();page_=0;monitor_=monitor;
     const auto& b=monitor.bounds;
     const int bottom=dockTop-14;
-    width_=std::min(760.f,(b.right-b.left)*96.f/monitor.dpi-24);
-    height_=std::min(455.f,(bottom-b.top)*96.f/monitor.dpi-12);
+    // The reference panel occupies 69% of the screen width and 74% of its height.
+    // Scale its contents uniformly, respecting readable sizes on small desktops.
+    const float fit=std::min((b.right-b.left)*.69f/760,(b.bottom-b.top)*.74f/455);
+    layoutDpi_=UINT(std::lround(96*std::clamp(fit,.85f*monitor.dpi/96,1.8f*monitor.dpi/96)));
+    width_=std::min(760.f,(b.right-b.left)*96.f/layoutDpi_-24);
+    height_=std::min(455.f,(bottom-b.top)*96.f/layoutDpi_-12);
     columns_=std::clamp(int((width_-32)/90),1,6);
     rows_=std::clamp(int((height_-gridTop_-28)/rowHeight_),1,4);
-    int w=px(width_,monitor.dpi),h=px(height_,monitor.dpi);
+    int w=px(width_,layoutDpi_),h=px(height_,layoutDpi_);
     require(SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,bottom-h,w,h,SWP_NOACTIVATE));
-    clipGlass(window_,0,0,w,h,px(23,monitor.dpi));
-    draw();fade(0,1);
+    draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
     ShowWindow(window_,SW_SHOW);
     SetForegroundWindow(window_);SetFocus(window_);
 }
@@ -102,9 +106,9 @@ void Launcher::draw() {
     const auto capacity=size_t(columns_*rows_);
     page_=std::min(page_,visible_.empty()?0:(visible_.size()-1)/capacity);
     if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
-    panel_=renderer_.layer(px(width_,monitor_.dpi),px(height_,monitor_.dpi),monitor_.dpi,[&]{
+    panel_=renderer_.layer(px(width_,layoutDpi_),px(height_,layoutDpi_),layoutDpi_,[&]{
         auto ink=D2D1::ColorF(.94f,.97f,1);
-        paintGlass(renderer_,width_,height_,23);
+        paintGlass(renderer_,width_,height_,8.f*monitor_.dpi/layoutDpi_);
         renderer_.rounded(rect(28,19,width_-28,49),14,D2D1::ColorF(1,1,1,.10f));
         renderer_.text(L"⌕",rect(40,19,62,49),18,ink);
         renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(68,19,width_-42,49),14,ink);
@@ -135,33 +139,30 @@ void Launcher::draw() {
     renderer_.commit();
 }
 void Launcher::fade(float from,float to) {
-    ComPtr<IDCompositionEffectGroup> effect;
-    ComPtr<IDCompositionAnimation> animation;
-    check(renderer_.comp->CreateEffectGroup(&effect));
-    check(renderer_.comp->CreateAnimation(&animation));
-    constexpr float duration=.16f;
-    float delta=to-from;
-    check(animation->AddCubic(0,from,0,3*delta/(duration*duration),-2*delta/(duration*duration*duration)));
-    check(animation->End(duration,to));
-    check(effect->SetOpacity(animation.Get()));
-    check(root_->SetEffect(effect.Get()));
-    ComPtr<IDCompositionAnimation> slide;
-    check(renderer_.comp->CreateAnimation(&slide));
-    const float lift=float(px(12,monitor_.dpi));
-    const float shift=-delta*lift;
-    check(slide->AddCubic(0,(1-from)*lift,0,3*shift/(duration*duration),-2*shift/(duration*duration*duration)));
-    check(slide->End(duration,(1-to)*lift));
-    check(root_->SetOffsetY(slide.Get()));
+    if(!effect_) {check(renderer_.comp->CreateEffectGroup(&effect_));check(root_->SetEffect(effect_.Get()));}
+    from_=from;to_=to;started_=frameTime();moving_=true;
+    frame(started_);
+    PostMessageW(host_,msgRequestFrame,0,0);
+}
+bool Launcher::frame(double now) {
+    if(!moving_) return false;
+    double t=(now-started_)/.16;
+    opacity_=std::lerp(from_,to_,float(springProgress(t)));
+    check(effect_->SetOpacity(opacity_));
+    check(root_->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
     renderer_.commit();
+    moving_=t<1;
+    if(!moving_ && closing_) hide();
+    return moving_;
 }
 void Launcher::hide() {
     if (!window_) return;
-    KillTimer(window_,1);closing_=false;
+    moving_=closing_=false;opacity_=0;
     ShowWindow(window_,SW_HIDE);
 }
 void Launcher::close() {
     if(closing_) return;
-    closing_=true;fade(1,0);SetTimer(window_,1,175,nullptr);
+    closing_=true;fade(opacity_,0);
 }
 void Launcher::launch(size_t index) {
     if(index>=visible_.size()) return;
@@ -187,10 +188,6 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
 }
 LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
     switch(msg) {
-    case WM_SIZE:
-        if(width_>0) clipGlass(window_,0,0,LOWORD(l),HIWORD(l),px(23,monitor_.dpi));
-        return 0;
-    case WM_TIMER:hide();return 0;
     case WM_ACTIVATE:if(LOWORD(w)==WA_INACTIVE && IsWindowVisible(window_)) close();return 0;
     case WM_DPICHANGED:hide();return 0;
     case WM_KEYDOWN:
@@ -210,7 +207,7 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
         else if(page_) --page_;
         draw();return 0;
     case WM_LBUTTONUP:{
-        float x=GET_X_LPARAM(l)*96.f/monitor_.dpi,y=GET_Y_LPARAM(l)*96.f/monitor_.dpi;
+        float x=GET_X_LPARAM(l)*96.f/layoutDpi_,y=GET_Y_LPARAM(l)*96.f/layoutDpi_;
         if(x>=16 && x<width_-16 && y>=gridTop_ && y<gridTop_+rows_*rowHeight_) {
             size_t row=size_t((y-gridTop_)/rowHeight_),column=size_t((x-16)*columns_/(width_-32));
             launch(page_*columns_*rows_+row*columns_+column);

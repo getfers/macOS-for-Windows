@@ -12,11 +12,13 @@ class WindowTracker {
     struct Known { fs::path file; std::wstring title; DWORD pid; };
     std::map<HWND,Known> known_;
     std::set<HWND> changed_;
+    std::map<HWND,RECT> visibleBounds_;
     bool initialized_{}, queued_{};
     HWND host_{};
     static inline WindowTracker* active_{};
     static void CALLBACK event(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD);
 public:
+    std::optional<RECT> takeBounds(HWND);
     void start(HWND target);
     std::vector<Entry> collect(const std::vector<fs::path>& pins);
     ~WindowTracker();

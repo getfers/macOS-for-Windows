@@ -28,11 +28,14 @@ void CALLBACK WindowTracker::event(HWINEVENTHOOK, DWORD type, HWND h,LONG obj,LO
     if (!self || !h || child != CHILDID_SELF || (type >= EVENT_OBJECT_CREATE && obj != OBJID_WINDOW)) return;
     if (type >= EVENT_OBJECT_CREATE && type != EVENT_OBJECT_DESTROY && GetAncestor(h,GA_ROOT) != h) return;
     if (type == EVENT_OBJECT_LOCATIONCHANGE && h != GetForegroundWindow()) return;
-    if (type==EVENT_OBJECT_DESTROY && !self->known_.contains(h) && !self->changed_.contains(h)) return;
+    if (type==EVENT_OBJECT_DESTROY && !self->known_.contains(h) &&
+        !self->changed_.contains(h) && !self->visibleBounds_.contains(h)) return;
+    if(type==EVENT_OBJECT_DESTROY && self->visibleBounds_.contains(h))
+        PostMessageW(self->host_,msgAnimate,type,reinterpret_cast<LPARAM>(h));
     if ((type==EVENT_SYSTEM_MINIMIZESTART || type==EVENT_SYSTEM_MINIMIZEEND || type==EVENT_OBJECT_SHOW)
-        && eligible(h)) PostMessageW(self->host_,msgAnimate,type,reinterpret_cast<LPARAM>(h));
+        && (eligible(h) || (type!=EVENT_OBJECT_SHOW && self->known_.contains(h)))) PostMessageW(self->host_,msgAnimate,type,reinterpret_cast<LPARAM>(h));
     try {
-        if (type!=EVENT_OBJECT_LOCATIONCHANGE) self->changed_.insert(h);
+        self->changed_.insert(h);
         if (!self->queued_) self->queued_=PostMessageW(self->host_,msgWindows,0,0)!=FALSE;
     } catch (...) { PostMessageW(self->host_,WM_CLOSE,0,0); }
 }
@@ -51,6 +54,10 @@ WindowTracker::~WindowTracker() {
     for (auto hook : hooks_) UnhookWinEvent(hook);
     active_=nullptr;
 }
+std::optional<RECT> WindowTracker::takeBounds(HWND h) {
+    auto node=visibleBounds_.extract(h);
+    return node.empty()?std::nullopt:std::optional<RECT>(node.mapped());
+}
 std::vector<Entry> WindowTracker::collect(const std::vector<fs::path>& pins) {
     queued_ = false;
     if (!initialized_) {
@@ -62,6 +69,14 @@ std::vector<Entry> WindowTracker::collect(const std::vector<fs::path>& pins) {
     }
     for (auto h:changed_) {
         if (!eligible(h)) { known_.erase(h); continue; }
+        RECT bounds{};
+        MONITORINFO monitor{sizeof(monitor)};
+        if(!IsIconic(h) && GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONULL),&monitor) &&
+           (monitor.dwFlags&MONITORINFOF_PRIMARY) &&
+           SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&bounds,sizeof(bounds))) &&
+           EqualRect(&bounds,&monitor.rcMonitor)==FALSE && IntersectRect(&bounds,&bounds,&monitor.rcMonitor))
+            visibleBounds_[h]=bounds;
+        else visibleBounds_.erase(h);
         DWORD pid{}; GetWindowThreadProcessId(h,&pid);
         auto [it,added]=known_.try_emplace(h);
         auto& row=it->second;

@@ -7,6 +7,7 @@ class Launcher {
     HWND window_{}, host_{};
     Renderer& renderer_;
     Monitor monitor_;
+    UINT layoutDpi_{96};
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> root_;
     Layer panel_;
@@ -17,7 +18,10 @@ class Launcher {
     float width_{}, height_{};
     int columns_{}, rows_{};
     static constexpr float gridTop_=70, rowHeight_=86;
-    bool closing_{};
+    bool closing_{},moving_{};
+    double started_{};
+    float opacity_{},from_{},to_{};
+    ComPtr<IDCompositionEffectGroup> effect_;
     void enumerate();
     void draw();
     void fade(float from,float to);
@@ -30,4 +34,5 @@ public:
     ~Launcher();
     void toggle(const Monitor&,int dockTop);
     void hide();
+    bool frame(double now);
 };

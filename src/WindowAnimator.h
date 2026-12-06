@@ -1,14 +1,20 @@
 #pragma once
-#include "Base.h"
+#include "Renderer.h"
 
 class WindowAnimator {
     struct Transition {
         HWND window{};
         HTHUMBNAIL thumbnail{};
-        RECT from{}, to{};
+        ComPtr<IDCompositionTarget> target;
+        ComPtr<IDCompositionEffectGroup> fade;
+        Layer ghost;
+        int surfaceWidth{},surfaceHeight{};
+        ComPtr<IDCompositionDevice> device;
+        RECT from{}, to{}, monitorBounds{};
+        SIZE sourceSize{};
         BYTE opacityFrom{}, opacityTo{};
         int milliseconds{};
-        std::chrono::steady_clock::time_point start;
+        double start{};
         ~Transition();
     };
     HWND host_;
@@ -16,6 +22,7 @@ class WindowAnimator {
 public:
     explicit WindowAnimator(HWND host):host_(host){}
     void start(HWND source,RECT from,RECT to,BYTE initialOpacity,BYTE finalOpacity,int ms);
-    void frame();
-    ~WindowAnimator();
+    void close(HWND,RECT,Renderer&);
+    bool frame(double now);
+
 };

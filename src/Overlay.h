@@ -20,10 +20,12 @@ class Overlay {
     OverlayKind kind_;
     bool inside_{}, islandOpen_{}, islandPinned_{};
     float islandExpansion_{}, islandFrom_{};
-    std::chrono::steady_clock::time_point islandEpoch_;
+    double islandEpoch_{};
+    bool islandMoving_{};
     HWND hwnd_{};
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> root_;
+    ComPtr<IDCompositionRectangleClip> islandClip_;
     Layer background_, content_;
     struct Tile { Layer layer; ComPtr<IDCompositionScaleTransform> scale; Spring spring; };
     std::vector<Tile> tiles_;
@@ -64,7 +66,7 @@ class Overlay {
     void dock();
     void islandContent();
     void expandIsland(bool open);
-    void islandFrame();
+
     void hover(float x);
     int index(float x) const;
     void menu(POINT p);
@@ -77,6 +79,7 @@ public:
     void updateApps(const std::vector<Entry>&);
     void updateMedia(const NowPlaying&);
     void clock();
+    bool islandFrame(double now);
     void visibility(HWND foreground);
     std::optional<RECT> iconBounds(HWND source) const;
     HMONITOR display() const { return monitor_.handle; }

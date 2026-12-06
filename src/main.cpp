@@ -2,6 +2,7 @@
 #include "Overlay.h"
 #include "Launcher.h"
 #include "WindowAnimator.h"
+#include "FrameClock.h"
 #include "TaskbarController.h"
 #include <dbt.h>
 #include <powersetting.h>
@@ -84,21 +85,23 @@ class App {
     std::unique_ptr<Launcher> launcher_;
     std::unique_ptr<WindowAnimator> animator_;
     std::unique_ptr<Media> media_;
+    std::unique_ptr<FrameClock> frames_;
     WindowTracker tracker_;
     TaskbarController guard_;
     std::jthread weatherWorker_;
     UINT weatherRequest_{};
+    bool weatherBusy_{};
     std::optional<WeatherReading> weather_;
 
     void refreshWeather() {
-        if(!config_.weather) return;
-        const auto request=++weatherRequest_;
-        weatherWorker_=std::jthread([host=h_,request,location=*config_.weather](std::stop_token stop){
-            try {
-                auto result=currentWeather(location);
-                if(result && !stop.stop_requested())
-                    PostMessageW(host,weatherReady,request,MAKELPARAM(result->degrees+120,result->code));
-            } catch (...) {}
+        if(weatherBusy_) return;
+        const auto request=weatherRequest_;
+        weatherBusy_=true;
+        weatherWorker_=std::jthread([host=h_,request,location=config_.weather](std::stop_token stop){
+            std::optional<WeatherReading> result;
+            try {result=currentWeather(location,stop);} catch (...) {}
+            if(!stop.stop_requested())
+                PostMessageW(host,weatherReady,request,result?MAKELPARAM(result->degrees+120,result->code):-1);
         });
     }
     void updateWeather() {
@@ -180,7 +183,14 @@ class App {
         SetTimer(h_,1,60000-(t.wSecond*1000+t.wMilliseconds),nullptr);
     }
     void animateWindow(DWORD event,HWND source) {
-        if(!animator_ || !IsWindow(source)) return;
+        if(!animator_) return;
+        if(event==EVENT_OBJECT_DESTROY) {
+            auto bounds=tracker_.takeBounds(source);
+            if(bounds && !layout_.empty() &&
+               IntersectRect(&*bounds,&*bounds,&layout_.front().bounds)) animator_->close(source,*bounds,*gpu_);
+            return;
+        }
+        if(!IsWindow(source)) return;
         RECT normal{};
         if(FAILED(DwmGetWindowAttribute(source,DWMWA_EXTENDED_FRAME_BOUNDS,&normal,sizeof(normal)))) return;
         WINDOWPLACEMENT placement{sizeof(placement)};
@@ -193,12 +203,12 @@ class App {
             // SHOW often arrives before the queued Dock refresh for a new window.
             windows();
             for(const auto& overlay:overlays_) if(auto icon=overlay->iconBounds(source)) {
-                animator_->start(source,*icon,normal,110,255,240);
+                animator_->start(source,*icon,normal,0,255,220);
                 return;
             }
             RECT smaller=normal;
             InflateRect(&smaller,-(normal.right-normal.left)/20,-(normal.bottom-normal.top)/20);
-            animator_->start(source,smaller,normal,0,255,200);
+            animator_->start(source,smaller,normal,0,255,220);
             return;
         }
         for(const auto& o:overlays_) if(o->display()==display) {
@@ -213,7 +223,9 @@ class App {
         if (msg==taskbarCreated_) {tray();guard_.refresh();return 0;}
         switch(msg) {
         case weatherReady:
-            if(w==weatherRequest_ && config_.weather) {
+            weatherBusy_=false;
+            if(w!=weatherRequest_) {refreshWeather();return 0;}
+            if(l!=-1) {
                 weather_=WeatherReading{int(LOWORD(l))-120,HIWORD(l)};
                 updateWeather();
             }
@@ -264,6 +276,17 @@ class App {
                 windows();screens(true);refreshWeather();
             }
             return 0;
+        case msgRequestFrame:if(frames_) frames_->request();return 0;
+        case msgFrame:{
+            if(!frames_) return 0;
+            frames_->received();
+            const double now=frameTime()+(w?0.:1.);
+            bool moving=animator_ && animator_->frame(now);
+            if(launcher_ && launcher_->frame(now)) moving=true;
+            for(auto& overlay:overlays_) if(overlay->islandFrame(now)) moving=true;
+            if(moving) frames_->request();
+            return 0;
+        }
         case msgWindows:if (gpu_) windows();return 0;
         case msgAnimate:animateWindow(static_cast<DWORD>(w),reinterpret_cast<HWND>(l));return 0;
         case WM_DISPLAYCHANGE:guard_.refresh();[[fallthrough]];
@@ -279,7 +302,6 @@ class App {
         case msgMedia:if (media_) for(auto& o:overlays_) o->updateMedia(media_->snapshot());return 0;
         case WM_TIMER:
             if(w==1) clock();
-            if(w==4 && animator_) animator_->frame();
             if(w==7) refreshWeather();
             return 0;
         case WM_TIMECHANGE:case WM_POWERBROADCAST:if (media_) clock();return TRUE;
@@ -327,6 +349,7 @@ public:
         launcher_=std::make_unique<Launcher>(*gpu_,h_);
         animator_=std::make_unique<WindowAnimator>(h_);
         media_=std::make_unique<Media>(h_);
+        frames_=std::make_unique<FrameClock>(h_);
         tracker_.start(h_);
         windows();screens(true);tray();clock();
         SetTimer(h_,7,15*60*1000,nullptr);
@@ -344,6 +367,7 @@ public:
         return r<0?1:static_cast<int>(msg.wParam);
     }
     ~App() {
+        frames_.reset();
         if(startHook_) UnhookWindowsHookEx(startHook_);
         animator_.reset();
         launcher_.reset();
@@ -375,6 +399,8 @@ int requestExit() {
     return WaitForSingleObject(process.value,15000)==WAIT_OBJECT_0?0:2;
 }
 int selfTest() {
+    if(springProgress(0)!=0 || springProgress(1)!=1 ||
+       !(springProgress(.1)<springProgress(.5) && springProgress(.5)<1)) return 1;
     RECT before{-1920,0,0,1080},work{-1920,0,0,1032},after{400,-1200,2400,0};
     RECT actual=relocateWork(work,before,after),expected{400,-1200,2400,-48};
     RECT newToolbar{-1920,25,0,1080},merged=restoreInsets(newToolbar,before,work);

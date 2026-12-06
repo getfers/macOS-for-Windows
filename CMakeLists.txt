@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(macOS-for-Windows VERSION 1.0.5 LANGUAGES CXX)
+project(macOS-for-Windows VERSION 1.0.6 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Configure on Windows with MSVC.")
 endif()

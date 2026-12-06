@@ -8,17 +8,14 @@ struct InternetHandle {
     HINTERNET value;
     ~InternetHandle(){if(value) WinHttpCloseHandle(value);}
 };
-}
-std::optional<WeatherReading> currentWeather(WeatherLocation location) {
+nlohmann::json fetch(LPCWSTR host,LPCWSTR path) {
     InternetHandle session{WinHttpOpen(L"macOS-for-Windows/1",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                       WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
     if(!session.value) return {};
     WinHttpSetTimeouts(session.value,1800,1800,1800,1800);
-    InternetHandle remote{WinHttpConnect(session.value,L"api.open-meteo.com",INTERNET_DEFAULT_HTTPS_PORT,0)};
+    InternetHandle remote{WinHttpConnect(session.value,host,INTERNET_DEFAULT_HTTPS_PORT,0)};
     if(!remote.value) return {};
-    auto query=std::format(L"/v1/forecast?latitude={:.2f}&longitude={:.2f}&current=temperature_2m,weather_code",
-                           location.latitude,location.longitude);
-    InternetHandle request{WinHttpOpenRequest(remote.value,L"GET",query.c_str(),nullptr,
+    InternetHandle request{WinHttpOpenRequest(remote.value,L"GET",path,nullptr,
                           WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE)};
     if(!request.value || !WinHttpSendRequest(request.value,nullptr,0,nullptr,0,0,0) ||
        !WinHttpReceiveResponse(request.value,nullptr)) return {};
@@ -34,7 +31,21 @@ std::optional<WeatherReading> currentWeather(WeatherLocation location) {
         if(body.size()+read>16384) return {};
         body.append(buffer,read);
     }
-    const auto json=nlohmann::json::parse(body,nullptr,false);
+    return nlohmann::json::parse(body,nullptr,false);
+}
+}
+std::optional<WeatherReading> currentWeather(std::optional<WeatherLocation> location,std::stop_token stop) {
+    if(!location) {
+        const auto geo=fetch(L"ipwho.is",L"/?fields=success,latitude,longitude");
+        if(!geo.is_object() || !geo.value("success",false) || !geo.contains("latitude") ||
+           !geo.contains("longitude") || !geo["latitude"].is_number() || !geo["longitude"].is_number()) return {};
+        location=WeatherLocation{geo["latitude"].get<double>(),geo["longitude"].get<double>()};
+    }
+    if(stop.stop_requested() || !std::isfinite(location->latitude) || !std::isfinite(location->longitude) ||
+       std::abs(location->latitude)>90 || std::abs(location->longitude)>180) return {};
+    auto query=std::format(L"/v1/forecast?latitude={:.2f}&longitude={:.2f}&current=temperature_2m,weather_code",
+                           location->latitude,location->longitude);
+    const auto json=fetch(L"api.open-meteo.com",query.c_str());
     if(!json.contains("current")) return {};
     const auto& now=json["current"];
     if(!now.contains("temperature_2m") || !now["temperature_2m"].is_number() ||

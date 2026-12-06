@@ -125,21 +125,19 @@ public static class ShellSnapshot {
         }
         return IntPtr.Zero;
     }
-    public static int InputWidth(IntPtr hwnd) {
-        IntPtr region=CreateRectRgn(0,0,0,0);
-        try {
-            Rect box;
-            if(GetWindowRgn(hwnd,region)==0 || GetRgnBox(region,out box)==0) return 0;
-            return box.R-box.L;
-        } finally { DeleteObject(region); }
+    [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int bytes);
+    public static int WindowWidth(IntPtr hwnd) {
+        Rect box;
+        return GetWindowRect(hwnd,out box)?box.R-box.L:0;
     }
     public static bool LauncherAboveDock(IntPtr hwnd) {
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         var region=CreateRectRgn(0,0,0,0);
         try {
             Rect launcher, dock;
-            if(!GetWindowRect(hwnd,out launcher) || GetWindowRgn(hwnd,region)==0 ||
-               PtInRegion(region,1,1) || !PtInRegion(region,(launcher.R-launcher.L)/2,4)) return false;
+            int corners;
+            if(!GetWindowRect(hwnd,out launcher) || GetWindowRgn(hwnd,region)!=0 ||
+               DwmGetWindowAttribute(hwnd,33,out corners,4)!=0 || corners!=2) return false;
             var monitor=MonitorFromWindow(hwnd,2);
             IntPtr h=IntPtr.Zero;
             while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
@@ -214,16 +212,16 @@ foreach ($mode in 'graceful','forced') {
         [ShellSnapshot]::PressWin()
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Win did not dismiss the launcher.'
         Wait-Until { [ShellSnapshot]::Visible($island) } 'Island stayed hidden after the launcher closed.'
-        $compact = [ShellSnapshot]::InputWidth($island)
-        if ($compact -lt 100) {throw 'Compact Island has no input region.'}
+        $compact = [ShellSnapshot]::WindowWidth($island)
+        if ($compact -lt 100) {throw 'Compact Island has an invalid width.'}
         [ShellSnapshot]::MoveOverIsland($island)
-        Wait-Until { [ShellSnapshot]::InputWidth($island) -ge 1.8*$compact } 'Hover did not expand the Island.'
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Hover did not expand the Island.'
         [ShellSnapshot]::LeaveIsland($island)
-        Wait-Until { [ShellSnapshot]::InputWidth($island) -eq $compact } 'Island did not return to its compact shape.'
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Island did not return to its compact shape.'
         [ShellSnapshot]::ClickIsland($island)
-        Wait-Until { [ShellSnapshot]::InputWidth($island) -ge 1.8*$compact } 'Click did not expand the Island.'
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Click did not expand the Island.'
         [ShellSnapshot]::ClickIsland($island)
-        Wait-Until { [ShellSnapshot]::InputWidth($island) -eq $compact } 'Second click did not collapse the Island.'
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Second click did not collapse the Island.'
         Start-Sleep -Seconds 4
         $cpuBefore = @($session | ForEach-Object { $_.Refresh(); $_.TotalProcessorTime.TotalMilliseconds })
         $interval = [Diagnostics.Stopwatch]::StartNew()

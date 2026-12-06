@@ -44,13 +44,13 @@ The first launch creates `%APPDATA%\macOS-for-Windows\config.json`. Use **Отк
 }
 ```
 
-A dropped shortcut contributes its executable path. Shortcut arguments and working directories are outside the pin format. For weather, replace null with an object containing latitude and longitude for your chosen city. For example, use {"latitude": 52.52, "longitude": 13.41} for Berlin. The app sends only the configured coordinates rounded to two decimal places. It requests temperature and WMO conditions every 15 minutes while running. Data by [Open-Meteo](https://open-meteo.com/en/docs).
+A dropped shortcut contributes its executable path. Shortcut arguments and working directories are outside the pin format. With `"weather": null` (the default), a background WinHTTP request to ipwho.is uses your public IP to estimate a location. To bypass IP lookup, set latitude and longitude for your chosen city. For example, use {"latitude": 52.52, "longitude": 13.41} for Berlin. Open-Meteo receives coordinates rounded to two decimal places. If the network is unavailable, the Dock retains the last reading from this session and retries at the next update. It requests temperature and WMO conditions every 15 minutes while running. Data by [Open-Meteo](https://open-meteo.com/en/docs).
 
 ## Rendering and idle work
 
-One D3D11 hardware device backs Direct2D, DirectWrite and DirectComposition across all overlays. Shell icons and thumbnails are decoded through WIC. Each visible Dock icon has a retained composition visual. Pointer movement retargets a damped spring, which DirectComposition evaluates between input events. The application has no continuous render loop. The UI thread waits in `GetMessageW`. The clock schedules its next minute boundary. Playback, battery, cursor and desktop events trigger the other updates.
+One D3D11 hardware device backs Direct2D, DirectWrite and DirectComposition across all overlays. Shell icons and thumbnails are decoded through WIC. Each visible Dock icon has a retained composition visual. Pointer movement retargets a damped spring, which DirectComposition evaluates between input events. The application has no continuous render loop. The UI thread waits in `GetMessageW`. While the Island, launcher or a window transition is moving, a worker waits for DWM presentation and requests one frame at a time. A performance counter timestamps the spring response. The clock schedules its next minute boundary. Playback, battery, cursor and desktop events trigger the other updates.
 
-DWM acrylic depends on Windows transparency settings and compositor support. Each panel clips the backdrop to its rounded HWND region and paints a single physical-pixel edge. A translucent rounded fill remains available when the backdrop is unavailable. RAM below 50 MB and 60/120+ Hz presentation are performance targets. Driver memory, DPI, icon count, active windows and display refresh rate affect measurements. For a useful idle baseline, report both processes' working sets, the measurement interval and the monitor configuration. Measure animation cadence on the compositor with a graphics trace.
+DWM acrylic depends on Windows transparency settings and compositor support. DWM extends the frame into the client area and supplies native rounded corners. Direct2D paints a vertical highlight and a single physical-pixel gradient edge. The expanded Island also clips its content in DirectComposition. A translucent rounded fill remains available when the backdrop is unavailable. RAM below 50 MB and 60/120+ Hz presentation are performance targets. Driver memory, DPI, icon count, active windows and display refresh rate affect measurements. For a useful idle baseline, report both processes' working sets, the measurement interval and the monitor configuration. Measure animation cadence on the compositor with a graphics trace.
 
 ## Session recovery
 
@@ -87,7 +87,7 @@ To run the interactive regression check, close any running instance, leave the p
 ./tests/Session.ps1 -Executable ./build/Release/macOS-for-Windows.exe
 ```
 
-### Primary-display glass check
+### Primary-display glass check in version 1.0.5
 
 On a 1920 × 1080 primary display at 96 DPI, eight-pixel black and white stripes measured 255 levels of contrast before the launcher opened and less than one level through its top glass margin. Changing the stripes to red changed that sample from RGB (77, 77, 76) to (155, 31, 31). This checks both blur and live transmission of background color. The HWND corner was outside the input region. An adjacent white pixel dimmed to 230 when the panel appeared.
 
@@ -114,4 +114,4 @@ On the 165 Hz primary display, a DXGI Desktop Duplication probe compared the Isl
 | Media | Event-driven C++/WinRT media sessions, bounded artwork reads and endpoint volume |
 | Config / main | Preferences, tray, hotkey, display reconciliation and process lifetime |
 
-The Dock caret invokes the Explorer overflow button through UI Automation. Explorer displays its own icon list and handles left and right clicks. If the shell does not expose the overflow button by its ID or Russian/English label, the panel links to taskbar settings. The glass notification panel opens the system notification centre. Some windows, including protected surfaces and minimized apps which stop supplying a DWM preview, can yield a blank or unavailable thumbnail. Windows still owns its underlying window transitions.
+The Dock caret invokes the Explorer overflow button through UI Automation. Explorer displays its own icon list and handles left and right clicks. If the shell does not expose the overflow button by its ID or Russian/English label, the panel links to taskbar settings. The glass notification panel opens the system notification centre. Some windows, including protected surfaces and minimized apps which stop supplying a DWM preview, can yield a blank or unavailable thumbnail. Opening, minimizing and restoring use live DWM thumbnails. After Windows destroys a source, a translucent outline at its last primary-monitor bounds shrinks to 92% and fades over 160 ms. Explorer owns its overflow window and Windows owns its underlying window transitions.

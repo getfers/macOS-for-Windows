@@ -1,6 +1,7 @@
 #include "Overlay.h"
 #include "Config.h"
 #include "Glass.h"
+#include "FrameClock.h"
 
 
 #include <mmdeviceapi.h>
@@ -8,7 +9,7 @@
 namespace {
 constexpr float pitch=50,pad=9,dockH=54,side=32,iconTop=10;
 constexpr float compactW=182,compactH=32,openW=338,openH=128;
-constexpr float islandRadius=16;
+
 auto color(float r,float g,float b,float a=1){return D2D1::ColorF(r,g,b,a);}
 auto rect(float l,float t,float r,float b){return D2D1::RectF(l,t,r,b);}
 void activate(HWND window) {
@@ -35,13 +36,24 @@ Overlay::Overlay(Renderer& gpu,Monitor m,OverlayKind kind,Actions actions)
         check(gpu_.comp->CreateTargetForHwnd(hwnd_,TRUE,&target_));
         check(gpu_.comp->CreateVisual(&root_));
         check(target_->SetRoot(root_.Get()));
-        applyAcrylic(hwnd_,island()?0xAC101010:0x1E282A30);
+        applyAcrylic(hwnd_);
         if(popup()) {
             if(trayPanel()) overflow_.connect();
             widthDip_=318;
             heightDip_=volume()?194.f:166.f;
             position();region();card();
         } else if(island()) {
+            check(gpu_.comp->CreateRectangleClip(&islandClip_));
+            float radius=float(px(8,monitor_.dpi));
+            check(islandClip_->SetTopLeftRadiusX(radius));
+            check(islandClip_->SetTopLeftRadiusY(radius));
+            check(islandClip_->SetTopRightRadiusX(radius));
+            check(islandClip_->SetTopRightRadiusY(radius));
+            check(islandClip_->SetBottomLeftRadiusX(radius));
+            check(islandClip_->SetBottomLeftRadiusY(radius));
+            check(islandClip_->SetBottomRightRadiusX(radius));
+            check(islandClip_->SetBottomRightRadiusY(radius));
+            check(root_->SetClip(islandClip_.Get()));
             widthDip_=compactW;heightDip_=compactH;
             position();region();clock();
         } else {
@@ -71,7 +83,10 @@ void Overlay::region() {
     auto dpi=monitor_.dpi;
     int w=px(widthDip_,dpi),h=px(heightDip_,dpi);
     if(w<=0 || h<=0) return;
-    clipGlass(hwnd_,0,0,w,h,px(island()?islandRadius:isDock()?26.f:17.f,dpi));
+    if(islandClip_) {
+        check(islandClip_->SetRight(float(w)));
+        check(islandClip_->SetBottom(float(h)));
+    }
 }
 void Overlay::dock() {
     auto dpi=monitor_.dpi;
@@ -83,7 +98,7 @@ void Overlay::dock() {
     position(); region();
     check(root_->RemoveAllVisuals()); tiles_.clear();content_={};
     background_=gpu_.layer(px(widthDip_,dpi),px(heightDip_,dpi),dpi,[&]{
-        paintGlass(gpu_,widthDip_,heightDip_,26);
+        paintGlass(gpu_,widthDip_,heightDip_);
         for (size_t n=0;n<count;++n) if (!apps_[first_+n].windows.empty()) {
             float x=pad+pitch*(float(n)+1.5f);
             gpu_.rounded(rect(x-1.6f,45,x+1.6f,48.2f),2,color(.98f,.98f,1,.94f));
@@ -127,7 +142,7 @@ void Overlay::visibility(HWND fg) {
         const bool visible=IsWindowVisible(hwnd_)!=FALSE;
         if(hide && visible) {
             ShowWindow(hwnd_,SW_HIDE);
-            KillTimer(hwnd_,2);KillTimer(hwnd_,6);
+            islandMoving_=false;KillTimer(hwnd_,6);
             islandOpen_=islandPinned_=inside_=false;
             islandExpansion_=0;
             widthDip_=compactW;heightDip_=compactH;
@@ -142,20 +157,21 @@ void Overlay::visibility(HWND fg) {
 void Overlay::expandIsland(bool open) {
     if(islandOpen_==open) return;
     islandOpen_=open;islandFrom_=islandExpansion_;
-    islandEpoch_=std::chrono::steady_clock::now();
+    islandEpoch_=frameTime();islandMoving_=true;
     if(open) actions_.media(MediaCommand::volume);
     islandContent();
-    SetTimer(hwnd_,2,15,nullptr);
+    PostMessageW(actions_.host,msgRequestFrame,0,0);
 }
-void Overlay::islandFrame() {
-    float elapsed=std::chrono::duration<float>(std::chrono::steady_clock::now()-islandEpoch_).count();
-    float t=std::clamp(elapsed/.22f,0.f,1.f);
-    islandExpansion_=std::lerp(islandFrom_,islandOpen_?1.f:0.f,t*t*(3-2*t));
+bool Overlay::islandFrame(double now) {
+    if(!islandMoving_) return false;
+    double t=(now-islandEpoch_)/.22;
+    islandExpansion_=std::lerp(islandFrom_,islandOpen_?1.f:0.f,float(springProgress(t)));
     widthDip_=std::lerp(compactW,openW,islandExpansion_);
     heightDip_=std::lerp(compactH,openH,islandExpansion_);
     position();
     islandContent();
-    if(t>=1) KillTimer(hwnd_,2);
+    islandMoving_=t<1;
+    return islandMoving_;
 }
 void Overlay::showVolume() {
     if(IsWindowVisible(hwnd_)) {KillTimer(hwnd_,5);ShowWindow(hwnd_,SW_HIDE);mixer_.clear();return;}
@@ -228,16 +244,17 @@ void Overlay::showTray() {
         if(TrayOverflow::visible()) overflow_.toggle();
         ShowWindow(hwnd_,SW_HIDE);return;
     }
-    trayAvailable_=TrayOverflow::visible() || overflow_.toggle();
     heightDip_=134;
-    position();region();card();
+    position();region();
     ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
+    trayAvailable_=TrayOverflow::visible() || overflow_.toggle();
+    card();
 }
 void Overlay::card() {
     if(content_.visual) check(root_->RemoveVisual(content_.visual.Get()));
     content_=gpu_.layer(px(widthDip_,monitor_.dpi),px(heightDip_,monitor_.dpi),monitor_.dpi,[&]{
         auto ink=color(.94f,.97f,1),accent=color(.46f,.83f,.95f);
-        paintGlass(gpu_,widthDip_,heightDip_,17);
+        paintGlass(gpu_,widthDip_,heightDip_);
         if(volume()) {
             auto slider=[&](float y,int percent) {
                 gpu_.rounded(rect(19,y-2,widthDip_-19,y+2),2,color(1,1,1,.21f));
@@ -392,7 +409,7 @@ void Overlay::islandContent() {
     if (content_.visual) check(root_->RemoveVisual(content_.visual.Get()));
     auto white=color(.97f,.97f,.99f),muted=color(.65f,.67f,.71f);
     content_=gpu_.layer(px(widthDip_,monitor_.dpi),px(heightDip_,monitor_.dpi),monitor_.dpi,[&]{
-        paintGlass(gpu_,widthDip_,heightDip_,islandRadius);
+        paintGlass(gpu_,widthDip_,heightDip_);
         if(islandExpansion_==0) {
             gpu_.text(L"♫",rect(17,0,38,compactH),14,white);
             gpu_.text(time_,rect(45,0,92,compactH),13,white,true);
@@ -546,7 +563,6 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
         if(island() && !islandPinned_) SetTimer(hwnd_,6,350,nullptr);
         return 0;
     case WM_TIMER:
-        if(w==2 && island()) islandFrame();
         if(w==3 && isDock()) {KillTimer(hwnd_,3);dockStatus();}
         if(w==5 && volume()) {KillTimer(hwnd_,5);ShowWindow(hwnd_,SW_HIDE);mixer_.clear();}
         if(w==6 && island()) {

@@ -48,6 +48,7 @@ inline bool samePath(const fs::path& a, const fs::path& b) {
     return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 constexpr UINT msgWindows = WM_APP + 1, msgDisplays = WM_APP + 2, msgMedia = WM_APP + 3,
-               msgTray = WM_APP + 4, msgAnimate = WM_APP + 5, msgFailure = WM_APP + 6;
+               msgTray = WM_APP + 4, msgAnimate = WM_APP + 5, msgFailure = WM_APP + 6,
+               msgFrame = WM_APP + 7, msgRequestFrame = WM_APP + 8;
 constexpr wchar_t hostClass[] = L"macOS-for-Windows.Session.1";
 constexpr wchar_t singleName[] = L"Local\\macOS-for-Windows.Session.1";
