@@ -12,7 +12,7 @@ std::wstring fold(std::wstring text) {
     return text;
 }
 }
-Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host) : host_(host),renderer_(renderer),glass_(glass) {}
+Launcher::Launcher(Renderer& renderer,HWND host) : host_(host),renderer_(renderer) {}
 Launcher::~Launcher() { if (window_) DestroyWindow(window_); }
 void Launcher::enumerate() {
     items_.clear();
@@ -76,7 +76,7 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
         require(type!=0);
         require(CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,MAKEINTATOM(type),
             L"Пуск",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),this)!=nullptr);
-        excludeFromCapture(window_);
+        applyAcrylic(window_);
         check(renderer_.comp->CreateTargetForHwnd(window_,TRUE,&target_));
         check(renderer_.comp->CreateVisual(&root_));
         check(target_->SetRoot(root_.Get()));
@@ -91,11 +91,10 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
     layoutDpi_=UINT(std::lround(96*std::clamp(fit,.85f*monitor.dpi/96,1.8f*monitor.dpi/96)));
     width_=std::min(760.f,(b.right-b.left)*96.f/layoutDpi_-24);
     height_=std::min(455.f,(bottom-b.top)*96.f/layoutDpi_-12);
-    columns_=std::clamp(int((width_-32)/90),1,6);
+    columns_=std::clamp(int((width_-2*gridInset_)/90),1,6);
     rows_=std::clamp(int((height_-gridTop_-28)/rowHeight_),1,4);
     int w=px(width_,layoutDpi_),h=px(height_,layoutDpi_);
     require(SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,bottom-h,w,h,SWP_NOACTIVATE));
-    glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
     draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
     ShowWindow(window_,SW_SHOW);
     SetForegroundWindow(window_);SetFocus(window_);
@@ -110,13 +109,14 @@ void Launcher::draw() {
     if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
     panel_=renderer_.layer(px(width_,layoutDpi_),px(height_,layoutDpi_),layoutDpi_,[&]{
         auto ink=D2D1::ColorF(.94f,.97f,1);
-        renderer_.rounded(rect(28,19,width_-28,49),14,D2D1::ColorF(1,1,1,.10f));
-        renderer_.text(L"⌕",rect(40,19,62,49),18,ink);
-        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(68,19,width_-42,49),14,ink);
-        const float cell=(width_-32)/columns_;
+        paintGlass(renderer_,width_,height_,float(px(28,monitor_.dpi))*96/layoutDpi_);
+        renderer_.rounded(rect(42,29,width_-42,56),13.5f,D2D1::ColorF(1,1,1,.12f));
+        renderer_.text(L"\uE721",rect(59,29,81,56),15,ink,false,false,true);
+        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(94,29,width_-56,56),14,ink);
+        const float cell=(width_-2*gridInset_)/columns_;
         for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
             const auto& app=items_[visible_[page_*capacity+n]];
-            float left=16+float(n%columns_)*cell,top=gridTop_+float(n/columns_)*rowHeight_;
+            float left=gridInset_+float(n%columns_)*cell,top=gridTop_+float(n/columns_)*rowHeight_;
             float middle=left+cell/2;
             renderer_.shellIcon(app.path,rect(middle-24,top+3,middle+24,top+51));
             auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
@@ -150,14 +150,11 @@ bool Launcher::frame(double now) {
     double t=(now-started_)/.16;
     opacity_=std::lerp(from_,to_,float(springProgress(t)));
     check(effect_->SetOpacity(opacity_));
-    check(panel_.visual->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
+    check(root_->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
     renderer_.commit();
     moving_=t<1;
     if(!moving_ && closing_) hide();
     return moving_;
-}
-void Launcher::backdrop() {
-    if(IsWindowVisible(window_)) glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
 }
 void Launcher::hide() {
     if (!window_) return;
@@ -216,8 +213,8 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
         draw();return 0;
     case WM_LBUTTONUP:{
         float x=GET_X_LPARAM(l)*96.f/layoutDpi_,y=GET_Y_LPARAM(l)*96.f/layoutDpi_;
-        if(x>=16 && x<width_-16 && y>=gridTop_ && y<gridTop_+rows_*rowHeight_) {
-            size_t row=size_t((y-gridTop_)/rowHeight_),column=size_t((x-16)*columns_/(width_-32));
+        if(x>=gridInset_ && x<width_-gridInset_ && y>=gridTop_ && y<gridTop_+rows_*rowHeight_) {
+            size_t row=size_t((y-gridTop_)/rowHeight_),column=size_t((x-gridInset_)*columns_/(width_-2*gridInset_));
             launch(page_*columns_*rows_+row*columns_+column);
         }
         return 0;

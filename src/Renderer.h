@@ -25,12 +25,12 @@ class Renderer {
     std::map<std::wstring,ComPtr<ID2D1Bitmap1>> shellIcons_;
     std::map<std::tuple<int,bool,bool,bool>,ComPtr<IDWriteTextFormat>> fonts_;
     ComPtr<ID2D1Bitmap1> bitmap(IWICBitmapSource*, UINT limit);
+    ComPtr<ID2D1Bitmap1> iconBitmap(HICON);
 public:
     ComPtr<IDCompositionDevice> comp;
     ComPtr<ID2D1DeviceContext> dc;
     ComPtr<ID2D1SolidColorBrush> brush;
     Renderer();
-    ID3D11Device* gpu() const {return gpu_.Get();}
     Layer surface(int width,int height);
     void paint(Layer&,int width,int height,UINT dpi,const std::function<void()>& paint);
     Layer layer(int width,int height,UINT dpi,const std::function<void()>& paint);

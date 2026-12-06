@@ -137,7 +137,7 @@ public static class ShellSnapshot {
             Rect launcher, dock;
             uint affinity;
             if(!GetWindowRect(hwnd,out launcher) || GetWindowRgn(hwnd,region)!=0 ||
-               !GetWindowDisplayAffinity(hwnd,out affinity) || affinity!=0x11) return false;
+               !GetWindowDisplayAffinity(hwnd,out affinity) || affinity!=0) return false;
             var monitor=MonitorFromWindow(hwnd,2);
             IntPtr h=IntPtr.Zero;
             while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {

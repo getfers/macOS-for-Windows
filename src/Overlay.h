@@ -15,8 +15,6 @@ enum MenuAction : UINT { openConfig = 100, reloadConfig, exitApp, openLauncher, 
 enum class OverlayKind { dock, island, volume, notifications, tray };
 class Overlay {
     Renderer& gpu_;
-    Glass& glass_;
-    GlassPanel pane_;
     Actions actions_;
     Monitor monitor_;
     OverlayKind kind_;
@@ -76,9 +74,8 @@ class Overlay {
     void scroll(int delta);
     void attach(Layer&);
 public:
-    Overlay(Renderer&,Glass&,Monitor,OverlayKind,Actions);
+    Overlay(Renderer&,Monitor,OverlayKind,Actions);
     ~Overlay();
-    void backdrop();
     float glassRadius() const;
     void updateApps(const std::vector<Entry>&);
     void updateMedia(const NowPlaying&);

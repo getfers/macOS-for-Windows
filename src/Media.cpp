@@ -1,5 +1,6 @@
 #include "Media.h"
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <mmdeviceapi.h>
@@ -8,6 +9,7 @@ namespace mc = winrt::Windows::Media::Control;
 namespace streams = winrt::Windows::Storage::Streams;
 using Manager = mc::GlobalSystemMediaTransportControlsSessionManager;
 using Session = mc::GlobalSystemMediaTransportControlsSession;
+using PlaybackStatus = mc::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 using namespace std::chrono_literals;
 
 struct Media::State {
@@ -86,15 +88,12 @@ void Media::run(std::shared_ptr<State> s) {
         Manager manager{nullptr};
         Session session{nullptr};
         Manager::CurrentSessionChanged_revoker selected;
+        Manager::SessionsChanged_revoker sessions;
         Session::PlaybackInfoChanged_revoker playback;
         Session::MediaPropertiesChanged_revoker properties;
         auto event = [weak=std::weak_ptr<State>(s)](MediaCommand c){
             return [weak,c](auto&&,auto&&){ if (auto state=weak.lock()) state->push(c); };
         };
-        try {
-            manager = result(Manager::RequestAsync());
-            selected = manager.CurrentSessionChanged(winrt::auto_revoke,event(MediaCommand::refresh));
-        } catch (const winrt::hresult_error&) {}
         s->push(MediaCommand::refresh);
         s->push(MediaCommand::volume);
         NowPlaying out;
@@ -109,9 +108,22 @@ void Media::run(std::shared_ptr<State> s) {
             try {
                 if (cmd == MediaCommand::volume || cmd == MediaCommand::louder || cmd == MediaCommand::quieter || cmd==MediaCommand::setVolume)
                     out.volume = endpointVolume(cmd,s->desiredVolume.load());
-                else if (manager) {
+                else {
+                    if(!manager) {
+                        manager=result(Manager::RequestAsync());
+                        selected=manager.CurrentSessionChanged(winrt::auto_revoke,event(MediaCommand::refresh));
+                        sessions=manager.SessionsChanged(winrt::auto_revoke,event(MediaCommand::refresh));
+                    }
                     auto current = manager.GetCurrentSession();
-                    if (current != session) {
+                    if(!current) {
+                        for(const auto& candidate:manager.GetSessions()) {
+                            if(!current) current=candidate;
+                            auto info=candidate.GetPlaybackInfo();
+                            if(info && info.PlaybackStatus()==PlaybackStatus::Playing) {current=candidate;break;}
+                        }
+                    }
+                    const bool changed=current!=session;
+                    if (changed) {
                         properties.revoke(); playback.revoke();
                         session = current;
                         out.title.clear(); out.artist.clear(); out.art.reset();
@@ -126,15 +138,14 @@ void Media::run(std::shared_ptr<State> s) {
                         if (cmd == MediaCommand::previous) result(session.TrySkipPreviousAsync());
                         if (cmd == MediaCommand::toggle) result(session.TryTogglePlayPauseAsync());
                         if (cmd == MediaCommand::next) result(session.TrySkipNextAsync());
-                        if (cmd == MediaCommand::refresh) {
+                        if (changed || cmd == MediaCommand::refresh) {
                             auto info = result(session.TryGetMediaPropertiesAsync());
                             out.title = info.Title(); out.artist = info.Artist();
                             out.art.reset();
-                            out.art = artwork(info.Thumbnail());
+                            try {out.art=artwork(info.Thumbnail());} catch (const winrt::hresult_error&) {}
                         }
                         auto info = session.GetPlaybackInfo();
-                        out.playing = info && info.PlaybackStatus() ==
-                            mc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                        out.playing=info && info.PlaybackStatus()==PlaybackStatus::Playing;
                     }
                 }
             } catch (...) {

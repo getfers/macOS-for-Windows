@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(macOS-for-Windows VERSION 1.0.7 LANGUAGES CXX)
+project(macOS-for-Windows VERSION 1.0.8 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Configure on Windows with MSVC.")
 endif()
@@ -21,7 +21,7 @@ target_compile_definitions(macOS-for-Windows PRIVATE UNICODE _UNICODE NOMINMAX W
   _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(macOS-for-Windows PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/EHsc;/permissive-;/utf-8;/bigobj>")
 target_link_libraries(macOS-for-Windows PRIVATE nlohmann_json::nlohmann_json
-  d3d11 d3dcompiler dxgi d2d1 dcomp dwrite dwmapi windowscodecs shcore shell32 shlwapi
+  d3d11 dxgi d2d1 dcomp dwrite dwmapi windowscodecs shcore shell32 shlwapi
   comctl32 ole32 oleaut32 uuid user32 gdi32 powrprof windowsapp winhttp delayimp)
 target_link_options(macOS-for-Windows PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:d2d1.dll
   /DELAYLOAD:dcomp.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:shell32.dll /DELAYLOAD:winhttp.dll)
