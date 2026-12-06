@@ -12,7 +12,7 @@ std::wstring fold(std::wstring text) {
     return text;
 }
 }
-Launcher::Launcher(Renderer& renderer,HWND host) : host_(host),renderer_(renderer) {}
+Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host) : host_(host),renderer_(renderer),glass_(glass) {}
 Launcher::~Launcher() { if (window_) DestroyWindow(window_); }
 void Launcher::enumerate() {
     items_.clear();
@@ -66,6 +66,7 @@ void Launcher::enumerate() {
 }
 void Launcher::toggle(const Monitor& monitor,int dockTop) {
     if (window_ && IsWindowVisible(window_) && !closing_) {close();return;}
+    if(GetForegroundWindow()!=window_) previousForeground_=GetForegroundWindow();
     if (!window_) {
         static ATOM type=[]{
             WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.lpfnWndProc=proc;
@@ -75,7 +76,7 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
         require(type!=0);
         require(CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,MAKEINTATOM(type),
             L"Пуск",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),this)!=nullptr);
-        applyAcrylic(window_);
+        excludeFromCapture(window_);
         check(renderer_.comp->CreateTargetForHwnd(window_,TRUE,&target_));
         check(renderer_.comp->CreateVisual(&root_));
         check(target_->SetRoot(root_.Get()));
@@ -94,6 +95,7 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
     rows_=std::clamp(int((height_-gridTop_-28)/rowHeight_),1,4);
     int w=px(width_,layoutDpi_),h=px(height_,layoutDpi_);
     require(SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,bottom-h,w,h,SWP_NOACTIVATE));
+    glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
     draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
     ShowWindow(window_,SW_SHOW);
     SetForegroundWindow(window_);SetFocus(window_);
@@ -108,7 +110,6 @@ void Launcher::draw() {
     if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
     panel_=renderer_.layer(px(width_,layoutDpi_),px(height_,layoutDpi_),layoutDpi_,[&]{
         auto ink=D2D1::ColorF(.94f,.97f,1);
-        paintGlass(renderer_,width_,height_,8.f*monitor_.dpi/layoutDpi_);
         renderer_.rounded(rect(28,19,width_-28,49),14,D2D1::ColorF(1,1,1,.10f));
         renderer_.text(L"⌕",rect(40,19,62,49),18,ink);
         renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(68,19,width_-42,49),14,ink);
@@ -149,16 +150,22 @@ bool Launcher::frame(double now) {
     double t=(now-started_)/.16;
     opacity_=std::lerp(from_,to_,float(springProgress(t)));
     check(effect_->SetOpacity(opacity_));
-    check(root_->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
+    check(panel_.visual->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
     renderer_.commit();
     moving_=t<1;
     if(!moving_ && closing_) hide();
     return moving_;
 }
+void Launcher::backdrop() {
+    if(IsWindowVisible(window_)) glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
+}
 void Launcher::hide() {
     if (!window_) return;
-    moving_=closing_=false;opacity_=0;
+    const bool returnFocus=GetForegroundWindow()==window_ && IsWindowVisible(previousForeground_);
+    closing_=true;
     ShowWindow(window_,SW_HIDE);
+    if(returnFocus) SetForegroundWindow(previousForeground_);
+    moving_=closing_=false;opacity_=0;
 }
 void Launcher::close() {
     if(closing_) return;
@@ -188,6 +195,7 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
 }
 LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
     switch(msg) {
+    case WM_NCHITTEST:return glassHitTest(window_,l,28);
     case WM_ACTIVATE:if(LOWORD(w)==WA_INACTIVE && IsWindowVisible(window_)) close();return 0;
     case WM_DPICHANGED:hide();return 0;
     case WM_KEYDOWN:

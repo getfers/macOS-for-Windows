@@ -1,11 +1,13 @@
 #pragma once
 #include "MonitorManager.h"
-#include "Renderer.h"
+#include "Glass.h"
 
 class Launcher {
     struct AppItem { std::wstring name, path; };
-    HWND window_{}, host_{};
+    HWND window_{}, host_{}, previousForeground_{};
     Renderer& renderer_;
+    Glass& glass_;
+    GlassPanel pane_;
     Monitor monitor_;
     UINT layoutDpi_{96};
     ComPtr<IDCompositionTarget> target_;
@@ -30,9 +32,11 @@ class Launcher {
     LRESULT message(UINT,WPARAM,LPARAM);
     static LRESULT CALLBACK proc(HWND,UINT,WPARAM,LPARAM);
 public:
-    Launcher(Renderer&,HWND);
+    Launcher(Renderer&,Glass&,HWND);
     ~Launcher();
     void toggle(const Monitor&,int dockTop);
     void hide();
+    void backdrop();
+    bool visible() const {return IsWindowVisible(window_)!=FALSE;}
     bool frame(double now);
 };

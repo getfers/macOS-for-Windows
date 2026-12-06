@@ -27,9 +27,18 @@ void Renderer::releaseScratch() {
     if (SUCCEEDED(gpu_.As(&dxgi))) dxgi->Trim();
 }
 Layer Renderer::layer(int w,int h,UINT dpi,const std::function<void()>& paint) {
+    auto layer=surface(w,h);
+    this->paint(layer,w,h,dpi,paint);
+    return layer;
+}
+Layer Renderer::surface(int w,int h) {
     Layer layer;
     check(comp->CreateVisual(&layer.visual));
     check(comp->CreateSurface(w,h,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED,&layer.surface));
+    check(layer.visual->SetContent(layer.surface.Get()));
+    return layer;
+}
+void Renderer::paint(Layer& layer,int w,int h,UINT dpi,const std::function<void()>& paint) {
     ComPtr<IDXGISurface> surface;
     POINT offset{};
     check(layer.surface->BeginDraw(nullptr,IID_PPV_ARGS(&surface),&offset));
@@ -54,8 +63,6 @@ Layer Renderer::layer(int w,int h,UINT dpi,const std::function<void()>& paint) {
         dc->SetTarget(nullptr);
     } catch (...) { dc->SetTarget(nullptr); layer.surface->EndDraw(); throw; }
     check(layer.surface->EndDraw());
-    check(layer.visual->SetContent(layer.surface.Get()));
-    return layer;
 }
 void Renderer::rounded(D2D1_RECT_F r,float radius,D2D1_COLOR_F c,bool stroke) {
     brush->SetColor(c);

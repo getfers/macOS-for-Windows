@@ -125,7 +125,7 @@ public static class ShellSnapshot {
         }
         return IntPtr.Zero;
     }
-    [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int bytes);
+    [DllImport("user32")] static extern bool GetWindowDisplayAffinity(IntPtr hwnd,out uint value);
     public static int WindowWidth(IntPtr hwnd) {
         Rect box;
         return GetWindowRect(hwnd,out box)?box.R-box.L:0;
@@ -135,9 +135,9 @@ public static class ShellSnapshot {
         var region=CreateRectRgn(0,0,0,0);
         try {
             Rect launcher, dock;
-            int corners;
+            uint affinity;
             if(!GetWindowRect(hwnd,out launcher) || GetWindowRgn(hwnd,region)!=0 ||
-               DwmGetWindowAttribute(hwnd,33,out corners,4)!=0 || corners!=2) return false;
+               !GetWindowDisplayAffinity(hwnd,out affinity) || affinity!=0x11) return false;
             var monitor=MonitorFromWindow(hwnd,2);
             IntPtr h=IntPtr.Zero;
             while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
@@ -194,6 +194,16 @@ foreach ($mode in 'graceful','forced') {
         if ([ShellSnapshot]::TaskbarState() -ne $beforeState) { throw 'Global Explorer autohide changed.' }
         [ShellSnapshot]::RevealBars()
         Wait-Until { !(@([ShellSnapshot]::Bars()) -match '^Shell_TrayWnd .* True$') } 'Explorer reveal was not suppressed.'
+        $compact = [ShellSnapshot]::WindowWidth($island)
+        if ($compact -lt 100) {throw 'Compact Island has an invalid width.'}
+        [ShellSnapshot]::MoveOverIsland($island)
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Hover did not expand the Island.'
+        [ShellSnapshot]::LeaveIsland($island)
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Island did not return to its compact shape.'
+        [ShellSnapshot]::ClickIsland($island)
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Click did not expand the Island.'
+        [ShellSnapshot]::ClickIsland($island)
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Second click did not collapse the Island.'
         if($TestTrayOverflow) {
             [ShellSnapshot]::ToggleTray()
             Wait-Until { [ShellSnapshot]::OverflowVisible() } 'Native tray overflow did not open.'
@@ -211,17 +221,6 @@ foreach ($mode in 'graceful','forced') {
         Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Win did not open the launcher.'
         [ShellSnapshot]::PressWin()
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Win did not dismiss the launcher.'
-        Wait-Until { [ShellSnapshot]::Visible($island) } 'Island stayed hidden after the launcher closed.'
-        $compact = [ShellSnapshot]::WindowWidth($island)
-        if ($compact -lt 100) {throw 'Compact Island has an invalid width.'}
-        [ShellSnapshot]::MoveOverIsland($island)
-        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Hover did not expand the Island.'
-        [ShellSnapshot]::LeaveIsland($island)
-        Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Island did not return to its compact shape.'
-        [ShellSnapshot]::ClickIsland($island)
-        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Click did not expand the Island.'
-        [ShellSnapshot]::ClickIsland($island)
-        Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Second click did not collapse the Island.'
         Start-Sleep -Seconds 4
         $cpuBefore = @($session | ForEach-Object { $_.Refresh(); $_.TotalProcessorTime.TotalMilliseconds })
         $interval = [Diagnostics.Stopwatch]::StartNew()

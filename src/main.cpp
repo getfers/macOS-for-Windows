@@ -80,6 +80,7 @@ class App {
     Config config_;
     std::vector<Monitor> layout_;
     std::unique_ptr<Renderer> gpu_;
+    std::unique_ptr<Glass> glass_;
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<Overlay>> overlays_;
     std::unique_ptr<Launcher> launcher_;
@@ -151,18 +152,20 @@ class App {
         });
         if (same && !force) return;
         if(launcher_) launcher_->hide();
+        animator_=std::make_unique<WindowAnimator>(h_,*gpu_);
         overlays_.clear();layout_=std::move(screens);
+        if(!layout_.empty()) glass_->connect(layout_.front().handle);
         Actions actions{h_,[this](auto& p,bool a){pin(p,a);},
             [this](MediaCommand c){media_->command(c);},
             [this](int value){media_->setVolume(value);}};
         for (auto& m : layout_) {
-            auto dock=std::make_unique<Overlay>(*gpu_,m,OverlayKind::dock,actions);
+            auto dock=std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::dock,actions);
             dock->updateApps(entries_);overlays_.push_back(std::move(dock));
-            auto island=std::make_unique<Overlay>(*gpu_,m,OverlayKind::island,actions);
+            auto island=std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::island,actions);
             island->updateMedia(media_->snapshot());overlays_.push_back(std::move(island));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::volume,actions));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::notifications,actions));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::tray,actions));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::volume,actions));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::notifications,actions));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::tray,actions));
         }
         auto fg=GetForegroundWindow();
         for (auto& o : overlays_) o->visibility(fg);
@@ -203,7 +206,8 @@ class App {
             // SHOW often arrives before the queued Dock refresh for a new window.
             windows();
             for(const auto& overlay:overlays_) if(auto icon=overlay->iconBounds(source)) {
-                animator_->start(source,*icon,normal,0,255,220);
+                if(!animator_->genie(source,normal,*icon,monitor->bounds,true))
+                    animator_->start(source,*icon,normal,0,255,260);
                 return;
             }
             RECT smaller=normal;
@@ -214,10 +218,29 @@ class App {
         for(const auto& o:overlays_) if(o->display()==display) {
             auto icon=o->iconBounds(source);
             if(!icon) continue;
-            if(event==EVENT_SYSTEM_MINIMIZESTART) animator_->start(source,normal,*icon,255,110,240);
-            else animator_->start(source,*icon,normal,110,255,240);
+            const bool reverse=event!=EVENT_SYSTEM_MINIMIZESTART;
+            if(!animator_->genie(source,normal,*icon,layout_.front().bounds,reverse)) {
+                if(reverse) animator_->start(source,*icon,normal,40,255,260);
+                else animator_->start(source,normal,*icon,255,60,280);
+            }
             break;
         }
+    }
+    void toggleWindow(HWND source) {
+        if(!IsWindow(source)) return;
+        const bool reverse=IsIconic(source)!=FALSE;
+        const bool minimize=GetForegroundWindow()==source && !reverse;
+        if(!minimize && !reverse) {SetForegroundWindow(source);return;}
+        if(!layout_.empty() && MonitorFromWindow(source,MONITOR_DEFAULTTONEAREST)==layout_.front().handle) {
+            RECT normal{};
+            WINDOWPLACEMENT placement{sizeof(placement)};
+            if(reverse && GetWindowPlacement(source,&placement)) normal=placement.rcNormalPosition;
+            else GetWindowRect(source,&normal);
+            if(normal.right>normal.left && normal.bottom>normal.top)
+                for(auto& o:overlays_) if(auto icon=o->iconBounds(source))
+                    if(animator_->genie(source,normal,*icon,layout_.front().bounds,reverse,true)) return;
+        }
+        ShowWindowAsync(source,reverse?SW_RESTORE:SW_MINIMIZE);
     }
     LRESULT message(UINT msg,WPARAM w,LPARAM l) {
         if (msg==taskbarCreated_) {tray();guard_.refresh();return 0;}
@@ -276,6 +299,8 @@ class App {
                 windows();screens(true);refreshWeather();
             }
             return 0;
+        case msgDockToggle:toggleWindow(reinterpret_cast<HWND>(l));return 0;
+        case msgSnapshot:
         case msgRequestFrame:if(frames_) frames_->request();return 0;
         case msgFrame:{
             if(!frames_) return 0;
@@ -303,6 +328,13 @@ class App {
         case WM_TIMER:
             if(w==1) clock();
             if(w==7) refreshWeather();
+            if(w==8 && glass_ && ((launcher_ && launcher_->visible()) ||
+                std::any_of(overlays_.begin(),overlays_.end(),[](const auto& o){return IsWindowVisible(o->window());}))) {
+                glass_->poll();
+                for(auto& o:overlays_) o->backdrop();
+                if(launcher_) launcher_->backdrop();
+                gpu_->commit();
+            }
             return 0;
         case WM_TIMECHANGE:case WM_POWERBROADCAST:if (media_) clock();return TRUE;
         case WM_QUERYENDSESSION:return TRUE;
@@ -315,8 +347,9 @@ class App {
         case msgFailure:{
             if (recovering_ || menu_) {restore();PostQuitMessage(2);return 0;}
             recovering_=true;
-            launcher_.reset();overlays_.clear();gpu_.reset();gpu_=std::make_unique<Renderer>();
-            launcher_=std::make_unique<Launcher>(*gpu_,h_);screens(true);
+            animator_.reset();launcher_.reset();overlays_.clear();glass_.reset();gpu_.reset();gpu_=std::make_unique<Renderer>();
+        glass_=std::make_unique<Glass>(*gpu_);
+            launcher_=std::make_unique<Launcher>(*gpu_,*glass_,h_);screens(true);
             recovering_=false; return 0;
         }
         }
@@ -346,12 +379,13 @@ public:
         if (!hotkey_) throw std::runtime_error("Ctrl+Shift+Q is already registered. Close the other hotkey owner and retry.");
         mainWindow=h_;
         gpu_=std::make_unique<Renderer>();
-        launcher_=std::make_unique<Launcher>(*gpu_,h_);
-        animator_=std::make_unique<WindowAnimator>(h_);
+        glass_=std::make_unique<Glass>(*gpu_);
+        launcher_=std::make_unique<Launcher>(*gpu_,*glass_,h_);
         media_=std::make_unique<Media>(h_);
         frames_=std::make_unique<FrameClock>(h_);
         tracker_.start(h_);
         windows();screens(true);tray();clock();
+        SetTimer(h_,8,32,nullptr);
         SetTimer(h_,7,15*60*1000,nullptr);
         refreshWeather();
         power_=RegisterPowerSettingNotification(h_,&GUID_BATTERY_PERCENTAGE_REMAINING,DEVICE_NOTIFY_WINDOW_HANDLE);

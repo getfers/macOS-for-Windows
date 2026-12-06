@@ -1,5 +1,6 @@
 #include "WindowAnimator.h"
 #include "FrameClock.h"
+#include "Glass.h"
 
 WindowAnimator::Transition::~Transition() {
     if(thumbnail) DwmUnregisterThumbnail(thumbnail);
@@ -57,6 +58,8 @@ void WindowAnimator::close(HWND source,RECT bounds,Renderer& gpu) {
     PostMessageW(host_,msgRequestFrame,0,0);
 }
 bool WindowAnimator::frame(double now) {
+    completeCapture(now);
+    if(funnel_) drawFunnel(now);
     std::erase_if(active_,[&](const auto& pair){
         const auto& t=*pair.second;
         double f=1000*(now-t.start)/t.milliseconds;
@@ -88,5 +91,171 @@ bool WindowAnimator::frame(double now) {
                      properties.rcDestination.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW);
         return false;
     });
-    return !active_.empty();
+    return !active_.empty() || pending_ || funnel_;
+}
+
+
+WindowAnimator::~WindowAnimator() {
+    if(funnel_ && funnel_->restore && sameWindow(funnel_->restore,funnel_->pid))
+        ShowWindowAsync(funnel_->restore,SW_RESTORE);
+    if(animation_) DestroyWindow(animation_);
+}
+
+LRESULT CALLBACK WindowAnimator::overlayProc(HWND h,UINT message,WPARAM w,LPARAM l) {
+    if(message==WM_NCHITTEST) return HTTRANSPARENT;
+    if(message==WM_ERASEBKGND) return 1;
+    return DefWindowProcW(h,message,w,l);
+}
+
+bool WindowAnimator::ensureOverlay(RECT bounds) {
+    if(animation_ && EqualRect(&screenBounds_,&bounds)) return true;
+    if(animation_) {screenTarget_.Reset();screen_={};DestroyWindow(animation_);animation_=nullptr;}
+    static const ATOM atom=[] {
+        WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.lpfnWndProc=overlayProc;
+        cls.lpszClassName=L"macOS-for-Windows.AnimationOverlay";return RegisterClassW(&cls);
+    }();
+    if(!atom) return false;
+    animation_=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_TOOLWINDOW|
+        WS_EX_NOACTIVATE,MAKEINTATOM(atom),L"Переход окна",WS_POPUP|WS_DISABLED,
+        bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
+        nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if(!animation_) return false;
+    excludeFromCapture(animation_);
+    check(gpu_.comp->CreateTargetForHwnd(animation_,TRUE,&screenTarget_));
+    screen_=gpu_.surface(bounds.right-bounds.left,bounds.bottom-bounds.top);
+    check(screenTarget_->SetRoot(screen_.visual.Get()));
+    screenBounds_=bounds;
+    return true;
+}
+
+bool WindowAnimator::sameWindow(HWND h,DWORD pid) {
+    DWORD current{};return GetWindowThreadProcessId(h,&current)!=0 && current==pid;
+}
+
+WindowAnimator::Snapshot WindowAnimator::snapshot(HWND source) {
+    DWORD affinity{};
+    if(GetWindowDisplayAffinity(source,&affinity) && affinity!=WDA_NONE) return {};
+    RECT r{};
+    if(!GetWindowRect(source,&r)) return {};
+    const int w=r.right-r.left,h=r.bottom-r.top;
+    if(w<2 || h<2 || uint64_t(w)*h>16'000'000) return {};
+    HDC dc=CreateCompatibleDC(nullptr);
+    if(!dc) return {};
+    struct FreeDC {HDC dc;~FreeDC(){DeleteDC(dc);}} free{dc};
+    BITMAPINFO info{};
+    info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB,0,0,0,0,0};
+    void* bits{};
+    auto bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+    if(!bitmap || !bits) {if(bitmap) DeleteObject(bitmap);return {};}
+    auto old=SelectObject(dc,bitmap);
+    struct FreeBitmap {HDC dc;HGDIOBJ old;HBITMAP bitmap;~FreeBitmap(){SelectObject(dc,old);DeleteObject(bitmap);}} cleanup{dc,old,bitmap};
+    if(!PrintWindow(source,dc,PW_RENDERFULLCONTENT)) return {};
+    GdiFlush();
+    auto* data=static_cast<uint32_t*>(bits);
+    if(std::none_of(data,data+size_t(w)*h,[](uint32_t color){return (color&0xffffff)!=0;})) return {};
+    return {w,h,{data,data+size_t(w)*h}};
+}
+
+bool WindowAnimator::genie(HWND source,RECT normal,RECT icon,RECT monitor,bool reverse,bool dockClick) {
+    if(ignore_==source && frameTime()<ignoreUntil_ && !dockClick) return true;
+    if(!dockClick && pending_ && pending_->source==source && pending_->reverse==reverse) return true;
+    DWORD pid{};if(!GetWindowThreadProcessId(source,&pid)) return false;
+    if(reverse && dockClick && savedSource_==source && savedPid_==pid && saved_) {
+        if(showFunnel({saved_,savedBounds_,icon,monitor,frameTime(),true,source,pid})) return true;
+    }
+    if(worker_ && !worker_->ready.load(std::memory_order_acquire)) return false;
+    auto task=std::make_shared<Capture>();
+    task->source=source;task->pid=pid;task->normal=normal;task->icon=icon;task->monitor=monitor;
+    task->reverse=reverse;task->dockClick=dockClick;task->requested=frameTime();
+    auto host=host_;
+    worker_=pending_=task;
+    std::thread([task,host] {
+        try {
+            if(sameWindow(task->source,task->pid)) task->image=snapshot(task->source);
+        } catch (...) {}
+        task->ready.store(true,std::memory_order_release);
+        PostMessageW(host,msgSnapshot,0,0);
+    }).detach(); // PrintWindow can block in the source app. The worker owns its state.
+    PostMessageW(host_,msgRequestFrame,0,0);
+    return true;
+}
+
+bool WindowAnimator::showFunnel(Funnel step) {
+    if(!ensureOverlay(step.monitor)) return false;
+    if(funnel_ && funnel_->restore && sameWindow(funnel_->restore,funnel_->pid)) ShowWindowAsync(funnel_->restore,SW_RESTORE);
+    funnel_=std::move(step);
+    drawFunnel(funnel_->started);
+    PostMessageW(host_,msgRequestFrame,0,0);
+    return true;
+}
+
+void WindowAnimator::completeCapture(double now) {
+    if(!pending_) return;
+    if(!pending_->ready.load(std::memory_order_acquire) && now-pending_->requested<.08) return;
+    auto task=std::move(pending_);
+    if(!sameWindow(task->source,task->pid)) return;
+    auto image=task->ready.load(std::memory_order_acquire)?std::move(task->image):Snapshot{};
+    bool reverse=task->reverse;
+    HWND source=task->source;
+    if(!image.pixels.empty()) {
+        auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE),96,96);
+        ComPtr<ID2D1Bitmap1> bitmap;
+        check(gpu_.dc->CreateBitmap(D2D1::SizeU(image.width,image.height),image.pixels.data(),
+                                   UINT(image.width)*4,&props,&bitmap));
+        if(!reverse) {saved_=bitmap;savedBounds_=task->normal;savedSource_=source;savedPid_=task->pid;}
+        if(showFunnel({bitmap,task->normal,task->icon,task->monitor,now,reverse,
+                       reverse && task->dockClick?source:nullptr,task->pid})) {
+            if(task->dockClick && !reverse) {
+                ignore_=source;ignoreUntil_=now+.5;ShowWindowAsync(source,SW_MINIMIZE);
+            }
+            return;
+        }
+    }
+    if(task->dockClick) {ShowWindowAsync(source,reverse?SW_RESTORE:SW_MINIMIZE);return;}
+    if(reverse) start(source,task->icon,task->normal,40,255,260);
+    else start(source,task->normal,task->icon,255,60,280);
+}
+
+void WindowAnimator::drawFunnel(double now) {
+    auto& a=*funnel_;
+    const double progress=(now-a.started)/(a.reverse?.260:.280);
+    if(progress>=1) {
+        if(a.restore && sameWindow(a.restore,a.pid)) {
+            ignore_=a.restore;ignoreUntil_=frameTime()+.45;
+            ShowWindowAsync(a.restore,SW_RESTORE);SetForegroundWindow(a.restore);
+        }
+        ShowWindow(animation_,SW_HIDE);funnel_.reset();return;
+    }
+    const float t=float(std::clamp(a.reverse?1-progress:progress,0.,1.));
+    const auto smooth=[](float x){x=std::clamp(x,0.f,1.f);return x*x*(3-2*x);};
+    constexpr int bands=50;
+    struct Edge {float left,right,y;};
+    auto row=[&](float v) -> Edge {
+        const float widthPhase=smooth((t-.35f*(1-v))/.65f);
+        const float slide=smooth((t-.13f)/.87f);
+        const float top=std::lerp(float(a.normal.top),float(a.icon.top),slide);
+        const float bottom=std::lerp(float(a.normal.bottom),float(a.icon.bottom),smooth(t/.79f));
+        return {std::lerp(float(a.normal.left),float(a.icon.left),widthPhase)-a.monitor.left,
+                std::lerp(float(a.normal.right),float(a.icon.right),widthPhase)-a.monitor.left,
+                std::lerp(top,bottom,v)-a.monitor.top};
+    };
+    auto size=a.bitmap->GetSize();
+    gpu_.paint(screen_,a.monitor.right-a.monitor.left,a.monitor.bottom-a.monitor.top,96,[&]{
+        for(int i=0;i<bands;++i) {
+            const auto upper=row(i/float(bands)),lower=row((i+1)/float(bands));
+            const float topW=upper.right-upper.left,bottomW=lower.right-lower.left;
+            const float ratio=topW/std::max(1.f,bottomW);
+            const D2D1_MATRIX_4X4_F map{
+                topW,0,0,0,
+                lower.left*ratio-upper.left,lower.y*ratio-upper.y,0,ratio-1,
+                0,0,1,0,
+                upper.left,upper.y,0,1};
+            const auto dest=D2D1::RectF(0,0,1,1);
+            const auto src=D2D1::RectF(0,size.height*i/bands,size.width,size.height*(i+1)/bands);
+            gpu_.dc->DrawBitmap(a.bitmap.Get(),&dest,1.f-.35f*t,D2D1_INTERPOLATION_MODE_LINEAR,&src,&map);
+        }
+    });
+    gpu_.commit();
+    SetWindowPos(animation_,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }

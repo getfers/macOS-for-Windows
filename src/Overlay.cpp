@@ -18,8 +18,8 @@ void activate(HWND window) {
     SetForegroundWindow(window);
 }
 }
-Overlay::Overlay(Renderer& gpu,Monitor m,OverlayKind kind,Actions actions)
-    : gpu_(gpu),actions_(std::move(actions)),monitor_(std::move(m)),kind_(kind) {
+Overlay::Overlay(Renderer& gpu,Glass& glass,Monitor m,OverlayKind kind,Actions actions)
+    : gpu_(gpu),glass_(glass),actions_(std::move(actions)),monitor_(std::move(m)),kind_(kind) {
     static const ATOM atom=[]{
         WNDCLASSW c{}; c.lpfnWndProc=proc; c.hInstance=GetModuleHandleW(nullptr);
         c.lpszClassName=L"macOS-for-Windows.Overlay"; c.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -36,7 +36,7 @@ Overlay::Overlay(Renderer& gpu,Monitor m,OverlayKind kind,Actions actions)
         check(gpu_.comp->CreateTargetForHwnd(hwnd_,TRUE,&target_));
         check(gpu_.comp->CreateVisual(&root_));
         check(target_->SetRoot(root_.Get()));
-        applyAcrylic(hwnd_);
+        excludeFromCapture(hwnd_);
         if(popup()) {
             if(trayPanel()) overflow_.connect();
             widthDip_=318;
@@ -44,7 +44,7 @@ Overlay::Overlay(Renderer& gpu,Monitor m,OverlayKind kind,Actions actions)
             position();region();card();
         } else if(island()) {
             check(gpu_.comp->CreateRectangleClip(&islandClip_));
-            float radius=float(px(8,monitor_.dpi));
+            float radius=float(px(glassRadius(),monitor_.dpi));
             check(islandClip_->SetTopLeftRadiusX(radius));
             check(islandClip_->SetTopLeftRadiusY(radius));
             check(islandClip_->SetTopRightRadiusX(radius));
@@ -88,6 +88,10 @@ void Overlay::region() {
         check(islandClip_->SetBottom(float(h)));
     }
 }
+float Overlay::glassRadius() const {return isDock()?dockH/2:island()?compactH/2:20.f;}
+void Overlay::backdrop() {
+    if(IsWindowVisible(hwnd_)) glass_.render(pane_,hwnd_,root_.Get(),float(px(glassRadius(),monitor_.dpi)));
+}
 void Overlay::dock() {
     auto dpi=monitor_.dpi;
     int available=monitor_.bounds.right-monitor_.bounds.left-px(12,dpi);
@@ -96,9 +100,8 @@ void Overlay::dock() {
     first_=std::min(first_,apps_.size()-count);
     widthDip_=2*pad+pitch*float(1+count); heightDip_=dockH;widthDip_+=251;
     position(); region();
-    check(root_->RemoveAllVisuals()); tiles_.clear();content_={};
+    check(root_->RemoveAllVisuals()); pane_={};tiles_.clear();content_={};
     background_=gpu_.layer(px(widthDip_,dpi),px(heightDip_,dpi),dpi,[&]{
-        paintGlass(gpu_,widthDip_,heightDip_);
         for (size_t n=0;n<count;++n) if (!apps_[first_+n].windows.empty()) {
             float x=pad+pitch*(float(n)+1.5f);
             gpu_.rounded(rect(x-1.6f,45,x+1.6f,48.2f),2,color(.98f,.98f,1,.94f));
@@ -122,7 +125,7 @@ void Overlay::dock() {
         check(t.layer.visual->SetTransform(t.scale.Get())); attach(t.layer);
         tiles_.push_back(std::move(t));
     }
-    clock();
+    clock();backdrop();
 }
 void Overlay::updateApps(const std::vector<Entry>& apps) {
     if (kind_!=OverlayKind::dock) return;
@@ -169,6 +172,7 @@ bool Overlay::islandFrame(double now) {
     widthDip_=std::lerp(compactW,openW,islandExpansion_);
     heightDip_=std::lerp(compactH,openH,islandExpansion_);
     position();
+    backdrop();
     islandContent();
     islandMoving_=t<1;
     return islandMoving_;
@@ -254,7 +258,6 @@ void Overlay::card() {
     if(content_.visual) check(root_->RemoveVisual(content_.visual.Get()));
     content_=gpu_.layer(px(widthDip_,monitor_.dpi),px(heightDip_,monitor_.dpi),monitor_.dpi,[&]{
         auto ink=color(.94f,.97f,1),accent=color(.46f,.83f,.95f);
-        paintGlass(gpu_,widthDip_,heightDip_);
         if(volume()) {
             auto slider=[&](float y,int percent) {
                 gpu_.rounded(rect(19,y-2,widthDip_-19,y+2),2,color(1,1,1,.21f));
@@ -409,7 +412,6 @@ void Overlay::islandContent() {
     if (content_.visual) check(root_->RemoveVisual(content_.visual.Get()));
     auto white=color(.97f,.97f,.99f),muted=color(.65f,.67f,.71f);
     content_=gpu_.layer(px(widthDip_,monitor_.dpi),px(heightDip_,monitor_.dpi),monitor_.dpi,[&]{
-        paintGlass(gpu_,widthDip_,heightDip_);
         if(islandExpansion_==0) {
             gpu_.text(L"♫",rect(17,0,38,compactH),14,white);
             gpu_.text(time_,rect(45,0,92,compactH),13,white,true);
@@ -484,7 +486,7 @@ void Overlay::click(float x,float y) {
         PostMessageW(actions_.host,WM_COMMAND,openLauncher,reinterpret_cast<LPARAM>(hwnd_));
     } else if (int i=index(x);i>=0) {
         auto& e=apps_[i];
-        if (!e.windows.empty()) activate(e.windows.front());
+        if (!e.windows.empty()) PostMessageW(actions_.host,msgDockToggle,0,reinterpret_cast<LPARAM>(e.windows.front()));
         else if (auto p=launchPath(e.file)) {
             if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",p->c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32) return;
             size_t tile=size_t(i)-first_+1;
@@ -544,6 +546,7 @@ LRESULT CALLBACK Overlay::proc(HWND h,UINT m,WPARAM w,LPARAM l) {
 LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
     float x=GET_X_LPARAM(l)*96.f/monitor_.dpi,y=GET_Y_LPARAM(l)*96.f/monitor_.dpi;
     switch(msg) {
+    case WM_NCHITTEST:return glassHitTest(hwnd_,l,glassRadius());
     case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
     case WM_ERASEBKGND:return 1;
     case WM_DPICHANGED:PostMessageW(actions_.host,msgDisplays,0,0);return 0;
