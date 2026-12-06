@@ -2,6 +2,19 @@
 #include <cwchar>
 
 namespace {
+// SPI_SETWORKAREA broadcasts WM_SETTINGCHANGE synchronously. The UI owns
+// top-level HWNDs even during shutdown, so dispatch sent messages while waiting.
+DWORD waitForGuard(DWORD count,const HANDLE* handles) {
+    const auto deadline=GetTickCount64()+10000;
+    for(;;) {
+        const auto now=GetTickCount64();
+        if(now>=deadline) return WAIT_TIMEOUT;
+        auto result=MsgWaitForMultipleObjectsEx(count,handles,DWORD(deadline-now),QS_SENDMESSAGE,0);
+        if(result!=WAIT_OBJECT_0+count) return result;
+        MSG msg{};
+        PeekMessageW(&msg,nullptr,0,0,PM_NOREMOVE|PM_QS_SENDMESSAGE);
+    }
+}
 struct Bar { HWND hwnd; DWORD pid; bool visible; };
 struct WorkArea { RECT bounds, original; };
 bool isBar(HWND h) {
@@ -140,10 +153,10 @@ void TaskbarController::start(HANDLE singleton) {
     CloseHandle(pi.hThread);
     process_.value = pi.hProcess;
     HANDLE waits[]{process_.value,ready_.value};
-    if (WaitForMultipleObjects(2,waits,FALSE,10000) != WAIT_OBJECT_0+1)
+    if (waitForGuard(2,waits) != WAIT_OBJECT_0+1)
         throw std::runtime_error("Explorer recovery process could not start");
 }
 void TaskbarController::stop() noexcept {
     if (stop_.value) SetEvent(stop_.value);
-    if (process_.value) WaitForSingleObject(process_.value,10000);
+    if (process_.value) waitForGuard(1,&process_.value);
 }

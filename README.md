@@ -19,14 +19,14 @@ For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup crea
 | Right-click an icon | Select a window, pin or unpin the application |
 | Drop an EXE or an application shortcut onto a Dock | Pin its executable on the Dock |
 | Scroll a crowded Dock | Page through the applications that fit on that monitor |
-| Press and release Winor click the Dock grid | Open the installed-app launcher |
+| Press and release Win or click the Dock grid | Open the installed-app launcher |
 | Type in the launcher | Filter installed desktop and packaged apps using Windows AppsFolder |
 | Press Enter or click a result | Launch that app |
-| Click the input indicator or music note in the Dock | Cycle the focused window's input layout or open the volume mixer |
+| Click the input indicator or speaker in the Dock | Cycle the focused window's input layout or open the volume mixer |
 | Click the date in the Dock | Open the notification panel and launch Windows Notification Center |
 | Hover over the compact Island | Expand the music card. Move away to return to the compact capsule |
 | Click the Island | Keep the card open or return it to its compact shape |
-| Click the caret in the Dock | See available application windows and the Exit command |
+| Click the caret in the Dock | Open the Windows hidden notification icons and the glass panel with the Exit command |
 | Click − or + | Change the default multimedia output volume by five percentage points |
 
 The Dock groups windows by executable path. Dots identify groups with open windows. Foreground fullscreen windows hide overlays on the primary display. A player must publish a Windows system media session to provide metadata, artwork or transport controls.
@@ -81,11 +81,15 @@ The native self-test checks signed monitor coordinates, work-area remapping, DPI
 
 On an interactive Windows 11 desktop, verify mixed-DPI displays, a display disconnect, fullscreen enter/leave, pin/drop/reload and supported media-player controls. Compare all monitors' taskbar visibility and work areas before launch and after both graceful and forced UI-process exit. A hosted build cannot establish physical refresh cadence, the visual result of acrylic or a working-set ceiling on another GPU.
 
-To run the interactive regression check, close any running instance, leave the pointer away from the Island, and run the following command. The script starts two short sessions on your current desktop. It checks launcher placement and the Island's compact, hover and click states, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases.
+To run the interactive regression check, close any running instance, leave the pointer away from the Island, and run the following command. The script starts two short sessions on your current desktop. It checks launcher placement and the Island's compact, hover and click states, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases. Add `-TestTrayOverflow` on a desktop with hidden notification icons to check that the native flyout opens and closes while the taskbar is hidden.
 
 ```powershell
 ./tests/Session.ps1 -Executable ./build/Release/macOS-for-Windows.exe
 ```
+
+### Primary-display glass check
+
+On a 1920 × 1080 primary display at 96 DPI, eight-pixel black and white stripes measured 255 levels of contrast before the launcher opened and less than one level through its top glass margin. Changing the stripes to red changed that sample from RGB (77, 77, 76) to (155, 31, 31). This checks both blur and live transmission of background color. The HWND corner was outside the input region. An adjacent white pixel dimmed to 230 when the panel appeared.
 
 ### Measurements for version 1.0.0
 
@@ -110,4 +114,4 @@ On the 165 Hz primary display, a DXGI Desktop Duplication probe compared the Isl
 | Media | Event-driven C++/WinRT media sessions, bounded artwork reads and endpoint volume |
 | Config / main | Preferences, tray, hotkey, display reconciliation and process lifetime |
 
-The Dock caret shows available app windows, rather than forwarding private Explorer tray callbacks. The glass notification panel opens the system notification centre. Some windows, including protected surfaces and minimized apps which stop supplying a DWM preview, can yield a blank or unavailable thumbnail. Windows still owns its underlying window transitions.
+The Dock caret invokes the Explorer overflow button through UI Automation. Explorer displays its own icon list and handles left and right clicks. If the shell does not expose the overflow button by its ID or Russian/English label, the panel links to taskbar settings. The glass notification panel opens the system notification centre. Some windows, including protected surfaces and minimized apps which stop supplying a DWM preview, can yield a blank or unavailable thumbnail. Windows still owns its underlying window transitions.

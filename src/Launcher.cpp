@@ -1,6 +1,7 @@
 #include "Launcher.h"
 #include "Glass.h"
 #include <shobjidl.h>
+#include <propkey.h>
 #include <set>
 
 namespace {
@@ -15,20 +16,29 @@ Launcher::~Launcher() { if (window_) DestroyWindow(window_); }
 void Launcher::enumerate() {
     items_.clear();
     ComPtr<IShellItem> folder;
-    check(SHCreateItemInKnownFolder(FOLDERID_AppsFolder,0,nullptr,IID_PPV_ARGS(&folder)));
     ComPtr<IEnumShellItems> apps;
-    check(folder->BindToHandler(nullptr,BHID_EnumItems,IID_PPV_ARGS(&apps)));
-    for (ComPtr<IShellItem> item;apps->Next(1,item.ReleaseAndGetAddressOf(),nullptr)==S_OK;) {
+    if(SUCCEEDED(SHCreateItemInKnownFolder(FOLDERID_AppsFolder,0,nullptr,IID_PPV_ARGS(&folder))))
+        folder->BindToHandler(nullptr,BHID_EnumItems,IID_PPV_ARGS(&apps));
+    std::set<std::wstring> known;
+    auto add=[&](const std::wstring& name,const std::wstring& path,IShellItem* item) {
+        auto key=fold(path);
+        ComPtr<IShellItem2> details;
+        PWSTR id{};
+        if(item && SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&details))) &&
+           SUCCEEDED(details->GetString(PKEY_AppUserModel_ID,&id)) && id && *id)
+            key=L"appid:"+fold(id);
+        CoTaskMemFree(id);
+        if(known.insert(key).second) items_.push_back({name,path});
+    };
+    for (ComPtr<IShellItem> item;apps && apps->Next(1,item.ReleaseAndGetAddressOf(),nullptr)==S_OK;) {
         PWSTR name{},path{};
         auto hr=item->GetDisplayName(SIGDN_NORMALDISPLAY,&name);
         if (SUCCEEDED(hr) && SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING,&path)))
-            items_.push_back({name,path});
+            add(name,path,item.Get());
         CoTaskMemFree(name);CoTaskMemFree(path);
     }
     // AppsFolder aggregates packaged and classic apps. Add Start shortcuts that
     // Shell hasn't indexed in AppsFolder, such as a newly installed user shortcut.
-    std::set<std::wstring> known;
-    for(const auto& item:items_) known.insert(fold(item.name));
     for(const auto* folderId:{&FOLDERID_Programs,&FOLDERID_CommonPrograms}) {
         PWSTR path{};
         if(FAILED(SHGetKnownFolderPath(*folderId,KF_FLAG_DONT_VERIFY,nullptr,&path))) continue;
@@ -42,7 +52,9 @@ void Launcher::enumerate() {
                 SHFILEINFOW shell{};
                 auto name=SHGetFileInfoW(shortcut.c_str(),0,&shell,sizeof(shell),SHGFI_DISPLAYNAME)?
                           std::wstring(shell.szDisplayName):shortcut.stem().wstring();
-                if(known.insert(fold(name)).second) items_.push_back({std::move(name),shortcut.wstring()});
+                ComPtr<IShellItem> link;
+                SHCreateItemFromParsingName(shortcut.c_str(),nullptr,IID_PPV_ARGS(&link));
+                add(name,shortcut.wstring(),link.Get());
             }
             if(!error) file.increment(error);
         }
@@ -104,13 +116,13 @@ void Launcher::draw() {
             renderer_.shellIcon(app.path,rect(middle-24,top+3,middle+24,top+51));
             auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
             if(cutoff!=std::wstring::npos) {
-                renderer_.text(app.name.substr(0,cutoff),rect(left+5,top+51,left+cell-3,top+65),12,ink);
+                renderer_.text(app.name.substr(0,cutoff),rect(left+4,top+51,left+cell-4,top+65),12,ink,false,true);
                 auto line=app.name.substr(cutoff+1);
                 if(line.size()>18) line=line.substr(0,17)+L"…";
-                renderer_.text(line,rect(left+5,top+65,left+cell-3,top+79),12,ink);
+                renderer_.text(line,rect(left+4,top+65,left+cell-4,top+79),12,ink,false,true);
             } else {
                 auto label=app.name.size()>18?app.name.substr(0,17)+L"…":app.name;
-                renderer_.text(label,rect(left+5,top+51,left+cell-3,top+70),12,ink);
+                renderer_.text(label,rect(left+4,top+51,left+cell-4,top+70),12,ink,false,true);
             }
         }
         if(visible_.empty()) renderer_.text(L"Приложения не найдены",rect(25,92,width_-25,141),16,ink);

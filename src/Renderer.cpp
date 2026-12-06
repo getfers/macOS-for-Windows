@@ -63,12 +63,13 @@ void Renderer::rounded(D2D1_RECT_F r,float radius,D2D1_COLOR_F c,bool stroke) {
     if (stroke) dc->DrawRoundedRectangle(shape,brush.Get(),1);
     else dc->FillRoundedRectangle(shape,brush.Get());
 }
-void Renderer::text(const std::wstring& s,D2D1_RECT_F r,float size,D2D1_COLOR_F color,bool bold) {
-    auto& font = fonts_[{int(size),bold}];
+void Renderer::text(const std::wstring& s,D2D1_RECT_F r,float size,D2D1_COLOR_F color,bool bold,bool centered,bool symbol) {
+    auto& font = fonts_[{int(size),bold,centered,symbol}];
     if (!font) {
-        check(write_->CreateTextFormat(L"Segoe UI",nullptr,bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+        check(write_->CreateTextFormat(symbol?L"Segoe Fluent Icons":L"Segoe UI",nullptr,bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
               DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"",&font));
         check(font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER));
+        if(centered) check(font->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER));
         check(font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP));
     }
     brush->SetColor(color);
@@ -131,13 +132,12 @@ HICON originalShellIcon(LPCWSTR item,UINT flags,int size) {
 void Renderer::icon(const Entry& e,D2D1_RECT_F dest) {
     auto [it,inserted] = icons_.try_emplace(iconKey(e));
     if (inserted) {
-        HICON h{};
-        if (!e.windows.empty()) {
+        HICON h=e.file.empty()?nullptr:originalShellIcon(e.file.c_str(),0,SHIL_EXTRALARGE);
+        if (!h && !e.windows.empty()) {
             DWORD_PTR result{};
             if (SendMessageTimeoutW(e.windows.front(),WM_GETICON,ICON_BIG,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,35,&result) && result)
                 h = CopyIcon(reinterpret_cast<HICON>(result));
         }
-        if (!h && !e.file.empty()) h=originalShellIcon(e.file.c_str(),0,SHIL_EXTRALARGE);
         if (!h && !e.file.empty()) PrivateExtractIconsW(e.file.c_str(),0,96,96,&h,nullptr,1,0);
         if (!h) return;
         ComPtr<IWICBitmap> bits;

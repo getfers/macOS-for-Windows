@@ -190,6 +190,12 @@ class App {
         if(event==EVENT_OBJECT_SHOW) {
             auto monitor=std::find_if(layout_.begin(),layout_.end(),[&](const Monitor& m){return m.handle==display;});
             if(IsIconic(source) || monitor==layout_.end() || coversMonitor(source,*monitor)) return;
+            // SHOW often arrives before the queued Dock refresh for a new window.
+            windows();
+            for(const auto& overlay:overlays_) if(auto icon=overlay->iconBounds(source)) {
+                animator_->start(source,*icon,normal,110,255,240);
+                return;
+            }
             RECT smaller=normal;
             InflateRect(&smaller,-(normal.right-normal.left)/20,-(normal.bottom-normal.top)/20);
             animator_->start(source,smaller,normal,0,255,200);
@@ -214,7 +220,7 @@ class App {
             return 0;
         case WM_COMMAND:
             if(LOWORD(w)==openTray) {
-                for(auto& o:overlays_) if(o->trayPanel()) {anchorPopup(*o);o->showTray(entries_);}
+                for(auto& o:overlays_) if(o->trayPanel()) {anchorPopup(*o);o->showTray();}
             }
             if(LOWORD(w)==systemNotifications) {
                 INPUT keys[4]{};
@@ -382,7 +388,9 @@ int selfTest() {
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR commandLine,int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const std::wstring_view arg(commandLine);
+    std::wstring_view arg(commandLine);
+    const auto end=arg.find_last_not_of(L" \t\r\n");
+    arg=arg.substr(0,end==std::wstring_view::npos?0:end+1);
     bool interactive=arg.empty();
     try {
         if (!interactive) {

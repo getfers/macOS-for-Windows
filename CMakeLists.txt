@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(macOS-for-Windows VERSION 1.0.4 LANGUAGES CXX)
+project(macOS-for-Windows VERSION 1.0.5 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Configure on Windows with MSVC.")
 endif()
@@ -15,14 +15,14 @@ configure_file(src/Version.rc.in Version.rc @ONLY)
 add_executable(macOS-for-Windows WIN32
   src/main.cpp src/MonitorManager.cpp src/TaskbarController.cpp src/WindowTracker.cpp
   src/Renderer.cpp src/Overlay.cpp src/Launcher.cpp src/Media.cpp src/Config.cpp
-  src/WindowAnimator.cpp src/Glass.cpp src/Weather.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/Version.rc")
+  src/WindowAnimator.cpp src/Glass.cpp src/Weather.cpp src/TrayOverflow.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/Version.rc")
 target_compile_features(macOS-for-Windows PRIVATE cxx_std_20)
 target_compile_definitions(macOS-for-Windows PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
   _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(macOS-for-Windows PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/EHsc;/permissive-;/utf-8;/bigobj>")
 target_link_libraries(macOS-for-Windows PRIVATE nlohmann_json::nlohmann_json
   d3d11 dxgi d2d1 dcomp dwrite dwmapi windowscodecs shcore shell32 shlwapi
-  comctl32 ole32 uuid user32 gdi32 powrprof windowsapp winhttp delayimp)
+  comctl32 ole32 oleaut32 uuid user32 gdi32 powrprof windowsapp winhttp delayimp)
 target_link_options(macOS-for-Windows PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:d2d1.dll
   /DELAYLOAD:dcomp.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:shell32.dll /DELAYLOAD:winhttp.dll)
 install(TARGETS macOS-for-Windows RUNTIME DESTINATION ".")
@@ -40,7 +40,7 @@ set(CPACK_NSIS_EXECUTABLES_DIRECTORY ".")
 set(CPACK_PACKAGE_EXECUTABLES "macOS-for-Windows" "macOS-for-Windows")
 set(CPACK_RESOURCE_FILE_LICENSE "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT")
 set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS [=[
-  MessageBox MB_YESNO|MB_DEFBUTTON2 "Start macOS-for-Windows at sign-in for all users?" /SD IDNO IDNO skipStartup
+  MessageBox MB_YESNO|MB_DEFBUTTON2 "Запускать macOS-for-Windows при входе в Windows для всех пользователей?" /SD IDNO IDNO skipStartup
   SetRegView 64
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows" '"$INSTDIR\macOS-for-Windows.exe"'
   SetRegView lastused
@@ -52,7 +52,7 @@ set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS [=[
   IfErrors closeFailed
   StrCmp $0 0 +3
   closeFailed:
-    MessageBox MB_ICONSTOP "Close macOS-for-Windows before uninstalling." /SD IDOK
+    MessageBox MB_ICONSTOP "Перед удалением закройте macOS-for-Windows." /SD IDOK
     Abort
   SetRegView 64
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows"

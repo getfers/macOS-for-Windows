@@ -1,5 +1,5 @@
 ﻿# Run in the interactive desktop session you want to test.
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable, [switch]$TestTrayOverflow)
 $ErrorActionPreference = 'Stop'
 $binary = (Resolve-Path -LiteralPath $Executable).Path
 if (Get-Process -Name 'macOS-for-Windows' -ErrorAction SilentlyContinue) {
@@ -53,6 +53,15 @@ public static class ShellSnapshot {
             }
         }
         throw new Exception("No visible Dock launcher");
+    }
+    public static bool OverflowVisible() {
+        foreach(var name in new[]{"TopLevelWindowForOverflowXamlIsland","NotifyIconOverflowWindow"})
+            if(IsWindowVisible(FindWindowExW(IntPtr.Zero,IntPtr.Zero,name,null))) return true;
+        return false;
+    }
+    public static void ToggleTray() {
+        var h=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"macOS-for-Windows.Session.1",null);
+        if(!PostMessageW(h,0x0111,new UIntPtr(107),IntPtr.Zero)) throw new Exception("Tray command failed.");
     }
     public static IntPtr Launcher() {
         var h=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"macOS-for-Windows.Launcher",null);
@@ -173,6 +182,8 @@ foreach ($mode in 'graceful','forced') {
         } 'Widgets or taskbar recovery did not become ready.'
         $session = @(Get-Process -Name 'macOS-for-Windows' | Where-Object SessionId -eq $ui.SessionId)
         if ($session.Count -ne 2) { throw 'Expected a UI and one recovery process.' }
+        $island = [ShellSnapshot]::Island($ui.Id)
+        Wait-Until { [ShellSnapshot]::Visible($island) } 'Compact Island did not appear at startup.'
         $full = @([ShellSnapshot]::Displays())
         $full
         if (!($full -match 'bounds=([^ ]+) work=\1 .*primary=1$')) {throw 'Primary work area is not full.'}
@@ -185,6 +196,12 @@ foreach ($mode in 'graceful','forced') {
         if ([ShellSnapshot]::TaskbarState() -ne $beforeState) { throw 'Global Explorer autohide changed.' }
         [ShellSnapshot]::RevealBars()
         Wait-Until { !(@([ShellSnapshot]::Bars()) -match '^Shell_TrayWnd .* True$') } 'Explorer reveal was not suppressed.'
+        if($TestTrayOverflow) {
+            [ShellSnapshot]::ToggleTray()
+            Wait-Until { [ShellSnapshot]::OverflowVisible() } 'Native tray overflow did not open.'
+            [ShellSnapshot]::ToggleTray()
+            Wait-Until { ![ShellSnapshot]::OverflowVisible() } 'Native tray overflow did not close.'
+        }
         [ShellSnapshot]::ClickDockLauncher($ui.Id)
         Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Dock did not open the launcher.'
         if (![ShellSnapshot]::LauncherAboveDock([ShellSnapshot]::Launcher())) {
@@ -196,8 +213,7 @@ foreach ($mode in 'graceful','forced') {
         Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Win did not open the launcher.'
         [ShellSnapshot]::PressWin()
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Win did not dismiss the launcher.'
-        $island = [ShellSnapshot]::Island($ui.Id)
-        if (![ShellSnapshot]::Visible($island)) {throw 'Compact Island did not appear at startup.'}
+        Wait-Until { [ShellSnapshot]::Visible($island) } 'Island stayed hidden after the launcher closed.'
         $compact = [ShellSnapshot]::InputWidth($island)
         if ($compact -lt 100) {throw 'Compact Island has no input region.'}
         [ShellSnapshot]::MoveOverIsland($island)
@@ -229,7 +245,8 @@ foreach ($mode in 'graceful','forced') {
         if ($mode -eq 'forced') { $ui.Kill() }
         else {
             $quit = Start-Process -FilePath $binary -ArgumentList '--quit' -WindowStyle Hidden -PassThru
-            if (!$quit.WaitForExit(20000) -or $quit.ExitCode) { throw 'Graceful exit failed.' }
+            if (!$quit.WaitForExit(20000)) {throw 'The --quit command timed out.'}
+            if ($quit.ExitCode) {throw "The --quit command returned $($quit.ExitCode), UI exited=$($ui.HasExited), UI exit code=$($ui.ExitCode)."}
         }
         if (!$ui.WaitForExit(10000)) { throw 'UI did not exit.' }
         Wait-Until {

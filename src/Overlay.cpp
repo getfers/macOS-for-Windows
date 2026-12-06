@@ -37,6 +37,7 @@ Overlay::Overlay(Renderer& gpu,Monitor m,OverlayKind kind,Actions actions)
         check(target_->SetRoot(root_.Get()));
         applyAcrylic(hwnd_,island()?0xAC101010:0x1E282A30);
         if(popup()) {
+            if(trayPanel()) overflow_.connect();
             widthDip_=318;
             heightDip_=volume()?194.f:166.f;
             position();region();card();
@@ -222,12 +223,13 @@ void Overlay::moveSlider(float x) {
         if(SUCCEEDED(row.control->SetMasterVolume(value/100.f,nullptr))) {row.percent=value;card();}
     }
 }
-void Overlay::showTray(const std::vector<Entry>& apps) {
-    if(IsWindowVisible(hwnd_)) {ShowWindow(hwnd_,SW_HIDE);return;}
-    trayApps_.clear();
-    for(const auto& app:apps)
-        if(!app.windows.empty() && trayApps_.size()<5) trayApps_.push_back(app);
-    heightDip_=113+34.f*trayApps_.size();
+void Overlay::showTray() {
+    if(IsWindowVisible(hwnd_)) {
+        if(TrayOverflow::visible()) overflow_.toggle();
+        ShowWindow(hwnd_,SW_HIDE);return;
+    }
+    trayAvailable_=TrayOverflow::visible() || overflow_.toggle();
+    heightDip_=134;
     position();region();card();
     ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
 }
@@ -263,12 +265,8 @@ void Overlay::card() {
             gpu_.text(L"Открыть центр Windows  ↗",rect(26,107,widthDip_-19,149),14,ink,true);
         } else if(trayPanel()) {
             gpu_.text(L"Фоновые приложения",rect(18,10,300,42),18,ink,true);
-            if(trayApps_.empty()) gpu_.text(L"Нет доступных приложений",rect(18,45,300,77),13,ink);
-            for(size_t i=0;i<trayApps_.size();++i) {
-                float y=48+34.f*i;
-                gpu_.icon(trayApps_[i],rect(18,y,44,y+26));
-                gpu_.text(trayApps_[i].title,rect(55,y-1,300,y+30),13,ink);
-            }
+            gpu_.text(trayAvailable_?L"Скрытые значки Windows":L"Настройки области уведомлений",
+                      rect(18,45,300,77),14,ink);
             gpu_.rounded(rect(14,heightDip_-44,304,heightDip_-10),10,color(1,1,1,.09f));
             gpu_.text(L"Выход",rect(25,heightDip_-44,300,heightDip_-10),14,ink,true);
         }
@@ -293,12 +291,13 @@ void Overlay::clock() {
     wchar_t time[10]{};
     swprintf_s(time,L"%02d:%02d",t.wHour,t.wMinute); time_=time;
     wchar_t date[80]{};
-    GetDateFormatEx(L"ru-RU",0,&t,L"ddd d MMM",date,ARRAYSIZE(date),nullptr);
+    GetDateFormatEx(L"ru-RU",0,&t,L"ddd, d MMM",date,ARRAYSIZE(date),nullptr);
+    CharUpperBuffW(date,1);
     date_=date;
     status_=date_+L"  "+time_;
     SYSTEM_POWER_STATUS power{};
     power_=GetSystemPowerStatus(&power) && power.BatteryFlag!=128 && power.BatteryLifePercent<=100
-        ?std::to_wstring(power.BatteryLifePercent)+L"%":L"Сеть";
+        ?std::to_wstring(power.BatteryLifePercent)+L"%":L"AC";
     if(isDock()) dockStatus();
     else if(notifications()) card();
     else if(island()) islandContent();
@@ -314,7 +313,7 @@ void Overlay::dockStatus() {
         gpu_.rounded(rect(3,12,4,42),.5f,color(1,1,1,.24f));
         gpu_.text(L"⌃",rect(13,0,40,dockH),19,ink,true);
         gpu_.text(label,rect(43,0,82,dockH),13,ink,true);
-        gpu_.text(L"♫",rect(87,0,110,dockH),16,ink);
+        gpu_.text(L"\uE767",rect(87,0,110,dockH),16,ink,false,false,true);
         gpu_.text(temperature_?std::to_wstring(*temperature_)+L"°":L"—°",rect(130,0,157,dockH),12,ink);
         gpu_.text(time_,rect(173,8,237,26),13,ink,true);
         gpu_.text(date_,rect(173,26,247,44),11,ink);
@@ -324,18 +323,48 @@ void Overlay::dockStatus() {
     if(temperature_) {
         bool snow=(weatherCode_>=71 && weatherCode_<=77) || weatherCode_==85 || weatherCode_==86;
         bool rain=weatherCode_>=51 && !snow;
-        auto symbol=gpu_.layer(px(18,monitor_.dpi),px(iconTop,monitor_.dpi),monitor_.dpi,[&]{
-            auto ink=snow?color(.82f,.95f,1):rain?color(.43f,.74f,1):color(1,.82f,.43f);
-            gpu_.text(snow?L"❄":rain?L"⋮":weatherCode_==0?L"☀":L"☁",rect(1,0,18,20),15,ink);
+        auto symbol=gpu_.layer(px(18,monitor_.dpi),px(23,monitor_.dpi),monitor_.dpi,[&]{
+            auto& dc=gpu_.dc;auto& brush=gpu_.brush;
+            const auto point=D2D1::Point2F;
+            if(weatherCode_<=1) {
+                brush->SetColor(color(1,.84f,.48f));
+                dc->FillEllipse(D2D1::Ellipse(point(9,10),3.6f,3.6f),brush.Get());
+                for(int i=0;i<8;++i) {
+                    float angle=i*.785398f,dx=std::cos(angle),dy=std::sin(angle);
+                    dc->DrawLine(point(9+5*dx,10+5*dy),point(9+7*dx,10+7*dy),brush.Get(),1.3f);
+                }
+            } else {
+                brush->SetColor(color(.83f,.91f,.98f));
+                dc->FillEllipse(D2D1::Ellipse(point(9,8),4.6f,4.6f),brush.Get());
+                gpu_.rounded(rect(1,8,17,14),3,color(.83f,.91f,.98f));
+            }
         });
         check(symbol.visual->SetOffsetX(float(px(112,monitor_.dpi))));
         ComPtr<IDCompositionAnimation> drift;
         check(gpu_.comp->CreateAnimation(&drift));
-        float base=float(px(17,monitor_.dpi)),distance=float(px(snow||rain?4.f:2.f,monitor_.dpi));
-        check(drift->AddSinusoidal(0,base,distance,snow?1.1f:rain?2.1f:.8f,0));
-        check(drift->End(2.4,base));
+        float base=float(px(17,monitor_.dpi));
         check(content_.visual->AddVisual(symbol.visual.Get(),TRUE,nullptr));
-        check(symbol.visual->SetOffsetY(drift.Get()));
+        if(rain || snow) {
+            auto drops=gpu_.layer(px(18,monitor_.dpi),px(7,monitor_.dpi),monitor_.dpi,[&]{
+                gpu_.brush->SetColor(color(.70f,.90f,1));
+                for(int i=0;i<3;++i) {
+                    float x=4+5.f*i,y=2+float(i%2);
+                    if(snow) gpu_.dc->FillEllipse(D2D1::Ellipse({x,y},1.2f,1.2f),gpu_.brush.Get());
+                    else gpu_.dc->DrawLine({x+1,y},{x,y+2.4f},gpu_.brush.Get(),1.2f);
+                }
+            });
+            float start=float(px(13,monitor_.dpi)),fall=float(px(5,monitor_.dpi));
+            const double cycle=snow?.8:.45;
+            for(int i=0;i<3;++i) check(drift->AddCubic(i*cycle,start,float(fall/cycle),0,0));
+            check(drift->End(3*cycle,start+fall));
+            check(symbol.visual->AddVisual(drops.visual.Get(),TRUE,nullptr));
+            check(drops.visual->SetOffsetY(drift.Get()));
+            check(symbol.visual->SetOffsetY(base));
+        } else {
+            check(drift->AddSinusoidal(0,base,float(px(2,monitor_.dpi)),.8f,0));
+            check(drift->End(2.4,base));
+            check(symbol.visual->SetOffsetY(drift.Get()));
+        }
     }
     gpu_.commit();
 }
@@ -412,9 +441,9 @@ void Overlay::click(float x,float y) {
         }
     } else if(trayPanel()) {
         if(y>=heightDip_-44) PostMessageW(actions_.host,WM_COMMAND,exitApp,0);
-        else if(y>=48) {
-            size_t row=size_t((y-48)/34);
-            if(row<trayApps_.size()) {activate(trayApps_[row].windows.front());ShowWindow(hwnd_,SW_HIDE);}
+        else if(y>=45 && y<=77) {
+            if(!trayAvailable_ || !overflow_.toggle())
+                ShellExecuteW(nullptr,L"open",L"ms-settings:taskbar",nullptr,nullptr,SW_SHOW);
         }
     } else if(island()) {
         if(islandExpansion_==1 && y>=79 && y<=112) {

@@ -2,6 +2,7 @@
 #include "Renderer.h"
 #include "Media.h"
 #include "MonitorManager.h"
+#include "TrayOverflow.h"
 #include <audiopolicy.h>
 
 struct Actions {
@@ -40,7 +41,8 @@ class Overlay {
     std::wstring status_;
     HWND foreground_{};
     bool dragging_{};
-    std::vector<Entry> trayApps_;
+    TrayOverflow overflow_;
+    bool trayAvailable_{};
     struct MixerRow { std::wstring name; ComPtr<ISimpleAudioVolume> control; int percent; };
     std::vector<MixerRow> mixer_;
     std::wstring output_;
@@ -85,7 +87,7 @@ public:
     HWND window() const { return hwnd_; }
     void showVolume();
     void showNotifications();
-    void showTray(const std::vector<Entry>&);
+    void showTray();
     void setWeather(std::optional<int>,int);
     void anchor(const RECT& bounds) { anchor_=bounds; }
 };
