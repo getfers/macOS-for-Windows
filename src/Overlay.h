@@ -11,7 +11,7 @@ struct Actions {
     std::function<void(MediaCommand)> media;
     std::function<void(int)> setVolume;
 };
-enum MenuAction : UINT { openConfig = 100, reloadConfig, exitApp, openLauncher, openVolume, openNotifications, systemNotifications, openTray };
+enum MenuAction : UINT { openConfig = 100, reloadConfig, exitApp, openLauncher, openVolume, openNotifications, systemNotifications, openTray, toggleDockAutoHide };
 enum class OverlayKind { dock, island, volume, notifications, tray };
 class Overlay {
     Renderer& gpu_;
@@ -21,7 +21,7 @@ class Overlay {
     Monitor monitor_;
     OverlayKind kind_;
     bool inside_{}, islandOpen_{}, islandPinned_{};
-    bool cover_{}, coverTransition_{}, hoverPending_{};
+    bool cover_{}, coverTransition_{}, islandPassThrough_{};
     float islandFromW_{}, islandFromH_{};
     double islandEpoch_{};
     bool islandMoving_{};
@@ -38,6 +38,12 @@ class Overlay {
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> root_;
     ComPtr<IDCompositionRectangleClip> islandClip_;
+    ComPtr<IDCompositionVisual> dockViewport_;
+    bool dockAutoHide_{true},dockCovered_{},edgeReveal_{},dockHidden_{},dockMoving_{};
+    float dockOffset_{},dockFrom_{};
+    double dockEpoch_{};
+    void revealDock(bool show);
+    bool dockFrame(double now);
     Layer background_, content_;
     struct Tile { Layer layer; ComPtr<IDCompositionScaleTransform> scale; Spring spring; D2D1_RECT_F bounds; };
     std::vector<Tile> tiles_;
@@ -97,6 +103,9 @@ class Overlay {
     bool islandControlsFrame(double now);
     bool controlsVisible() const {return islandOpen_ && !cover_ && !islandMoving_;}
     bool coverButton(float x,float y) const;
+    bool playerButton(float x,float y) const;
+    bool compactIsland() const;
+    void islandInput(bool passThrough);
     float dockControl(float x) const;
     int islandButton(float,float) const;
     void updateIslandVolume(float x);
@@ -118,8 +127,11 @@ public:
     void updateMedia(const NowPlaying&);
     void clock();
     void refreshNotifications() {if(isDock()) {unread_=overflow_.unread();dockStatus();}}
-    bool islandFrame(double now);
-    void visibility(HWND foreground);
+    bool frame(double now);
+    void visibility(HWND foreground,bool launcherOpen);
+    void pointer(POINT screen,bool keepDock,bool launcherOpen);
+    void setDockAutoHide(bool enabled) {dockAutoHide_=enabled;}
+    void raise();
     std::optional<RECT> iconBounds(HWND source) const;
     HMONITOR display() const { return monitor_.handle; }
     bool volumePanel() const { return volume(); }

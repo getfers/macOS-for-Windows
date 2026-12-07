@@ -214,16 +214,18 @@ void Launcher::toggle(const Monitor& monitor) {
     draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
     ShowWindow(window_,SW_SHOW);
     focusWindow();
+    PostMessageW(host_,msgWindows,0,0);
 }
 void Launcher::place(const Monitor& monitor) {
     const auto& b=monitor.bounds;
     const int w=b.right-b.left,h=b.bottom-b.top;
     layoutDpi_=monitor.dpi;
-    width_=std::min(680.f,w*96.f/layoutDpi_);
-    height_=std::min(460.f,h*96.f/layoutDpi_);
-    columns_=std::clamp(int((width_-2*gridInset_)/90),1,6);
+    width_=w*96.f/layoutDpi_*.88f;
+    height_=h*96.f/layoutDpi_;
+    columns_=std::clamp(int(width_/110),1,7);
+    gridTop_=std::max(64.f,height_*.09f);
+    gridBottom_=std::max(gridTop_+1,height_*.95f);
     offsetX_=(w-px(width_,layoutDpi_))/2;
-    gridOffset_=(h*96.f/layoutDpi_-height_)/2;
     require(SetWindowPos(window_,HWND_TOPMOST,b.left,b.top,w,h,SWP_NOACTIVATE));
     glass_.render(pane_,window_,root_.Get(),0);
 }
@@ -248,15 +250,30 @@ void Launcher::focusWindow() {
     }
     if(GetForegroundWindow()==window_) SetFocus(window_);
 }
-int Launcher::categoryColumns() const {
-    return std::clamp(int((width_-2*gridInset_)/134),1,3);
+int Launcher::categoryRows() const {
+    if(!columns_) return 0;
+    const int needed=(int(groups_.size())+columns_-1)/columns_;
+    return std::clamp(int((gridBottom_-gridTop_)/118),1,needed);
 }
 size_t Launcher::categoryCapacity() const {
-    return size_t(categoryColumns()*std::clamp(int((height_-gridTop_-27)/120),1,3));
+    return size_t(columns_*categoryRows());
+}
+int Launcher::appRows() const {
+    return std::clamp(int((gridBottom_-appGridTop())/104),1,5);
+}
+float Launcher::appRowHeight() const {
+    return std::max(1.f,(gridBottom_-appGridTop())/appRows());
 }
 size_t Launcher::appCapacity() const {
-    if(!columns_) return 0;
-    return size_t(columns_*std::clamp(int((height_-appGridTop()-26)/appRowHeight()),1,4));
+    return size_t(columns_*appRows());
+}
+D2D1_RECT_F Launcher::appSlot(size_t slot) const {
+    const float step=width_/columns_;
+    const float cx=(float(slot%columns_)+.5f)*step;
+    const float height=appRowHeight();
+    const float cy=appGridTop()+(float(slot/columns_)+.5f)*height;
+    const float half=std::min(step*.45f,64.f),halfHeight=std::min(height*.47f,52.f);
+    return rect(cx-half,cy-halfHeight,cx+half,cy+halfHeight);
 }
 size_t Launcher::pageCount() const {
     const auto capacity=showingCategories()?categoryCapacity():appCapacity();
@@ -264,17 +281,24 @@ size_t Launcher::pageCount() const {
     return capacity?std::max(size_t(1),(total+capacity-1)/capacity):1;
 }
 D2D1_RECT_F Launcher::viewButton() const {
-    return rect(width_-137,29,width_-10,56);
+    return rect(width_-129,26,width_,56);
 }
 D2D1_RECT_F Launcher::searchField() const {
-    const float half=std::clamp(width_/2-147,30.f,190.f);
-    return rect(width_/2-half,29,width_/2+half,56);
+    const float half=std::clamp(width_/2-140,36.f,174.f);
+    return rect(width_/2-half,26,width_/2+half,56);
 }
 D2D1_RECT_F Launcher::categoryCell(size_t slot) const {
-    const auto columns=categoryColumns();
-    const float step=(width_-2*gridInset_)/columns;
-    const float x=gridInset_+float(slot%columns)*step,y=gridTop_+float(slot/columns)*120;
-    return rect(x+7,y,x+step-7,y+93);
+    const size_t row=slot/columns_;
+    const size_t first=page_*categoryCapacity()+row*columns_;
+    const size_t count=std::min(size_t(columns_),groups_.size()-first);
+    const float step=width_/columns_,rowHeight=(gridBottom_-gridTop_)/categoryRows();
+    const float cx=(width_-count*step)/2+(float(slot%columns_)+.5f)*step;
+    const float half=std::min(82.f,step*.43f),height=std::clamp(rowHeight-26,32.f,138.f);
+    const float y=gridTop_+(row+.5f)*rowHeight-(height+25)/2;
+    return rect(cx-half,y,cx+half,y+height);
+}
+D2D1_RECT_F Launcher::backButton() const {
+    return rect(0,gridTop_,90,gridTop_+27);
 }
 void Launcher::drawIcon(const AppItem& app,D2D1_RECT_F bounds) {
     if(!app.bitmap && !fallbackIcon_)
@@ -289,19 +313,22 @@ void Launcher::drawCategories() {
         const auto& group=groups_[i];
         glassTile(renderer_,bounds,19,group.empty()?.06f:.12f);
         const float middle=(bounds.left+bounds.right)/2;
-        constexpr float cell=36, pitch=42;
+        const float cell=std::clamp(std::min((bounds.bottom-bounds.top-14)/2-4,(bounds.right-bounds.left-18)/2),12.f,52.f);
+        const float pitch=cell+7;
         for(size_t slot=0;slot<std::min(group.size(),size_t(4));++slot) {
-            const float x=middle-39+float(slot%2)*pitch,y=bounds.top+8+float(slot/2)*pitch;
+            const float x=middle-(cell+pitch)/2+float(slot%2)*pitch;
+            const float y=(bounds.top+bounds.bottom-cell-pitch)/2+float(slot/2)*pitch;
             if(slot==3 && group.size()>4) {
                 glassTile(renderer_,rect(x,y,x+cell,y+cell),8,.12f);
                 for(size_t mini=0;mini<4 && mini+3<group.size();++mini) {
-                    const float mx=x+4+float(mini%2)*15,my=y+4+float(mini/2)*15;
-                    drawIcon(items_[group[mini+3]],rect(mx,my,mx+13,my+13));
+                    const float half=cell/2;
+                    const float mx=x+float(mini%2)*half,my=y+float(mini/2)*half;
+                    drawIcon(items_[group[mini+3]],rect(mx+3,my+3,mx+half-2,my+half-2));
                 }
             } else drawIcon(items_[group[slot]],rect(x+2,y+2,x+cell-2,y+cell-2));
         }
         renderer_.text(categoryNames[i],rect(bounds.left-4,bounds.bottom+1,bounds.right+4,bounds.bottom+23),
-                       12,group.empty()?D2D1::ColorF(.82f,.86f,.93f):ink,true,true);
+                       14,group.empty()?D2D1::ColorF(.82f,.86f,.93f):ink,true,true);
     }
 }
 void Launcher::openCategory(Category category) {
@@ -323,7 +350,7 @@ void Launcher::draw() {
            items_[i].searchName.find(term)!=std::wstring::npos) visible_.push_back(i);
     const auto capacity=appCapacity();
     page_=std::min(page_,pageCount()-1);
-    const SIZE size{px(width_,layoutDpi_),px(height_+gridOffset_,layoutDpi_)};
+    const SIZE size{px(width_,layoutDpi_),px(height_,layoutDpi_)};
     if(!panel_.visual || panelSize_.cx!=size.cx || panelSize_.cy!=size.cy) {
         if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
         panel_=renderer_.surface(size.cx,size.cy);
@@ -334,49 +361,46 @@ void Launcher::draw() {
         const auto view=viewButton();
         const auto search=searchField();
         glassTile(renderer_,search,13.5f,searchActive_?.20f:.11f);
-        renderer_.text(L"\uE721",rect(search.left+12,29,search.left+34,56),15,ink,false,false,true);
-        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(search.left+38,29,search.right-10,56),14,ink);
+        renderer_.text(L"\uE721",rect(search.left+12,search.top,search.left+34,search.bottom),15,ink,false,false,true);
+        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(search.left+38,search.top,search.right-10,search.bottom),14,ink);
         glassTile(renderer_,view,13.5f);
         renderer_.text(categoryView_?L"Вид: Категория":L"Вид: Список",view,12,ink,true,true);
-        D2D1::Matrix3x2F layout;
-        renderer_.dc->GetTransform(&layout);
-        renderer_.dc->SetTransform(D2D1::Matrix3x2F::Translation(0,gridOffset_)*layout);
         if(category_) {
-            glassTile(renderer_,rect(26,64,100,83),9);
-            renderer_.text(L"‹  Все",rect(26,64,100,83),12,ink,true,true);
+            const auto back=backButton();
+            glassTile(renderer_,back,13);
+            renderer_.text(L"‹  Все",back,12,ink,true,true);
             renderer_.text(query_.empty()?categoryNames[size_t(*category_)]:L"Результаты поиска",
-                           rect(113,61,width_-26,86),16,ink,true);
+                           rect(width_*.25f,back.top,width_*.75f,back.bottom),17,ink,true,true);
         }
         if(showingCategories() && loaded_) drawCategories();
         else {
-            const float cell=(width_-2*gridInset_)/columns_;
-            const float iconHalf=21.f;
-            const float captionSize=12.f;
+            const float captionSize=14.f;
             for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
                 const auto& app=items_[visible_[page_*capacity+n]];
-                float left=gridInset_+float(n%columns_)*cell,top=appGridTop()+float(n/columns_)*appRowHeight();
-                float middle=left+cell/2;
-                const float iconTop=top+24-iconHalf;
-                drawIcon(app,rect(middle-iconHalf,iconTop,middle+iconHalf,iconTop+2*iconHalf));
+                const auto bounds=appSlot(n);
+                const float left=bounds.left,right=bounds.right,top=bounds.top;
+                const float middle=(left+right)/2;
+                const float iconHalf=std::clamp((bounds.bottom-top-32)/2,12.f,34.f);
+                drawIcon(app,rect(middle-iconHalf,top,middle+iconHalf,top+2*iconHalf));
+                const float labelTop=top+2*iconHalf+3;
                 auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
                 if(cutoff!=std::wstring::npos) {
-                    renderer_.text(app.name.substr(0,cutoff),rect(left+4,top+46,left+cell-4,top+60),captionSize,ink,false,true);
+                    renderer_.text(app.name.substr(0,cutoff),rect(left,labelTop,right,labelTop+15),captionSize,ink,false,true);
                     auto line=app.name.substr(cutoff+1);
                     if(line.size()>18) line=line.substr(0,17)+L"…";
-                    renderer_.text(line,rect(left+4,top+60,left+cell-4,top+74),captionSize,ink,false,true);
+                    renderer_.text(line,rect(left,labelTop+15,right,labelTop+30),captionSize,ink,false,true);
                 } else {
                     auto label=app.name.size()>18?app.name.substr(0,17)+L"…":app.name;
-                    renderer_.text(label,rect(left+4,top+46,left+cell-4,top+66),captionSize,ink,false,true);
+                    renderer_.text(label,rect(left,labelTop,right,labelTop+18),captionSize,ink,false,true);
                 }
             }
-            if(visible_.empty()) renderer_.text(loaded_?L"Приложения не найдены":L"Загрузка приложений…",rect(25,92,width_-25,141),16,ink);
+            if(visible_.empty()) renderer_.text(loaded_?L"Приложения не найдены":L"Загрузка приложений…",rect(25,appGridTop(),width_-25,appGridTop()+55),16,ink,false,true);
         }
         if(!launchError_.empty()) renderer_.text(launchError_,rect(26,height_-28,width_-100,height_-4),13,ink);
         if(pageCount()>1) {
             auto pages=std::to_wstring(page_+1)+L" / "+std::to_wstring(pageCount());
-            renderer_.text(pages,rect(width_-95,height_-29,width_-12,height_-4),13,ink);
+            renderer_.text(pages,rect(width_/2-45,gridBottom_,width_/2+45,height_-3),13,ink,false,true);
         }
-        renderer_.dc->SetTransform(layout);
     });
     check(panel_.visual->SetOffsetX(float(offsetX_)));
     check(panel_.visual->SetOffsetY((1-opacity_)*px(12,layoutDpi_)));
@@ -409,6 +433,11 @@ void Launcher::hide() {
     ShowWindow(window_,SW_HIDE);
     if(returnFocus) SetForegroundWindow(previousForeground_);
     moving_=closing_=false;opacity_=0;
+    PostMessageW(host_,msgWindows,0,0);
+    if(panel_.visual) {
+        root_->RemoveVisual(panel_.visual.Get());
+        panel_={};
+    }
     if(pane_.layer.visual) {
         root_->SetContent(nullptr);
         pane_={};
@@ -492,21 +521,21 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
             categoryView_=!categoryView_;
             category_.reset();page_=0;draw();return 0;
         }
-        y-=gridOffset_;
-        if(category_ && contains(rect(26,61,100,85),x,y)) {
-            goBack();
+        if(category_ && contains(backButton(),x,y)) {
+            goBack();return 0;
         } else if(showingCategories()) {
             const auto capacity=categoryCapacity();
             for(size_t n=0;n<capacity && page_*capacity+n<groups_.size();++n) {
                 auto bounds=categoryCell(n);bounds.bottom+=23;
-                if(contains(bounds,x,y)) {openCategory(Category(page_*capacity+n));break;}
+                if(contains(bounds,x,y)) {openCategory(Category(page_*capacity+n));return 0;}
             }
-        } else if(x>=gridInset_ && x<width_-gridInset_ && y>=appGridTop()) {
-            size_t row=size_t((y-appGridTop())/appRowHeight()),column=size_t((x-gridInset_)*columns_/(width_-2*gridInset_));
-            const auto index=row*columns_+column,capacity=appCapacity();
-            if(index<capacity) launch(page_*capacity+index);
+        } else {
+            const auto capacity=appCapacity();
+            for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
+                if(contains(appSlot(n),x,y)) {launch(page_*capacity+n);return 0;}
+            }
         }
-        return 0;
+        close();return 0;
     }
     }
     return DefWindowProcW(window_,msg,w,l);

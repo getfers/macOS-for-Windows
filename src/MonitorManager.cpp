@@ -27,17 +27,31 @@ RECT relocateWork(const RECT& r, const RECT& old, const RECT& b) {
     return out.left < out.right && out.top < out.bottom ? out : b;
 }
 
-bool coversMonitor(HWND h, const Monitor& m) {
-    if (!h || IsIconic(h) || h == GetShellWindow() || h == GetDesktopWindow()) return false;
-    if (IsZoomed(h) && (GetWindowLongPtrW(h,GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
+namespace {
+bool appBounds(HWND h,RECT& r) {
+    if(!h || !IsWindowVisible(h) || IsIconic(h) || h==GetShellWindow() || h==GetDesktopWindow()) return false;
     wchar_t cls[64]{};
-    GetClassNameW(h, cls, 64);
-    if (!wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman") || wcsstr(cls,L"TrayWnd") || !wcscmp(cls,L"macOS-for-Windows.Launcher")) return false;
+    GetClassNameW(h,cls,ARRAYSIZE(cls));
+    if(!wcscmp(cls,L"WorkerW") || !wcscmp(cls,L"Progman") || wcsstr(cls,L"TrayWnd") ||
+       std::wstring_view(cls).starts_with(L"macOS-for-Windows.")) return false;
+    DWORD cloaked{};
+    if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked))) && cloaked) return false;
+    return SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))) || GetWindowRect(h,&r);
+}
+}
+bool coversMonitor(HWND h, const Monitor& m) {
+    if (IsZoomed(h) && (GetWindowLongPtrW(h,GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
     RECT r{};
-    if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))) &&
-        !GetWindowRect(h, &r)) return false;
+    if(!appBounds(h,r)) return false;
     return r.left <= m.bounds.left && r.top <= m.bounds.top &&
            r.right >= m.bounds.right && r.bottom >= m.bounds.bottom;
+}
+bool coversDock(HWND h,const Monitor& m,const RECT& dock) {
+    RECT bounds{},intersection{};
+    if(!appBounds(h,bounds) || !IntersectRect(&intersection,&m.bounds,&bounds)) return false;
+    if(IsZoomed(h) && MonitorFromWindow(h,MONITOR_DEFAULTTONULL)==m.handle) return true;
+    const RECT lowerZone{m.bounds.left,dock.top,m.bounds.right,m.bounds.bottom};
+    return IntersectRect(&intersection,&bounds,&lowerZone)!=FALSE;
 }
 RECT restoreInsets(RECT current, const RECT& applied, const RECT& original) {
     // Keep an edge that Explorer or another appbar changed during the session.

@@ -40,9 +40,9 @@ class Launcher {
     std::optional<Category> category_;
     float width_{}, height_{};
     int columns_{},offsetX_{};
-    float gridOffset_{};
+    float gridTop_{},gridBottom_{};
     SIZE panelSize_{};
-    static constexpr float gridTop_=62, rowHeight_=92, gridInset_=25, sectionHeader_=25;
+    static constexpr float sectionHeader_=36;
     bool closing_{},moving_{};
     double started_{};
     float opacity_{},from_{},to_{};
@@ -50,11 +50,14 @@ class Launcher {
     static std::vector<AppItem> enumerate(std::stop_token);
     static Category classify(std::wstring metadata);
     bool showingCategories() const {return categoryView_ && !category_ && query_.empty();}
-    int categoryColumns() const;
+    int categoryRows() const;
     size_t categoryCapacity() const;
     size_t pageCount() const;
     float appGridTop() const {return gridTop_+(category_?sectionHeader_:0);}
-    float appRowHeight() const {return category_?85.f:rowHeight_;}
+    int appRows() const;
+    float appRowHeight() const;
+    D2D1_RECT_F appSlot(size_t slot) const;
+    D2D1_RECT_F backButton() const;
     size_t appCapacity() const;
     D2D1_RECT_F searchField() const;
     D2D1_RECT_F viewButton() const;

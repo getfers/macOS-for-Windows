@@ -42,6 +42,7 @@ Config Config::load() {
     std::ifstream in(path);
     Json data = Json::parse(in);
     if (!data.is_object()) throw std::runtime_error("config.json must contain an object");
+    v.dockAutoHide=data.value("dockAutoHide",true);
     if(data.contains("weather") && !data["weather"].is_null()) {
         const auto& coordinates=data["weather"];
         WeatherLocation location{coordinates.at("latitude").get<double>(),coordinates.at("longitude").get<double>()};
@@ -62,7 +63,7 @@ Config Config::load() {
 void Config::save() const {
     const auto dir = directory();
     fs::create_directories(dir);
-    Json j{{"pinned", Json::array()}};
+    Json j{{"pinned", Json::array()},{"dockAutoHide",dockAutoHide}};
     j["weather"]=weather?Json{{"latitude",weather->latitude},{"longitude",weather->longitude}}:Json(nullptr);
     for (const auto& p : pins) {
         auto utf = p.u8string();

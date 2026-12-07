@@ -57,9 +57,14 @@ public static class ShellSnapshot {
         IntPtr h=IntPtr.Zero;
         while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
             int owner; GetWindowThreadProcessId(h,out owner);
-            if(owner==pid && IsWindowVisible(h)) {
+            if(owner==pid) {
+                var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
+                if(GetMonitorInfoW(MonitorFromWindow(h,0),ref info)) {
+                    SetCursorPos((info.Bounds.L+info.Bounds.R)/2,info.Bounds.B-1);
+                    System.Threading.Thread.Sleep(400);
+                }
                 Rect bounds;
-                if(GetWindowRect(h,out bounds) && SetCursorPos(bounds.L+(int)(25*GetDpiForWindow(h)/96),bounds.B-(int)(28*GetDpiForWindow(h)/96))) {
+                if(IsWindowVisible(h) && GetWindowRect(h,out bounds) && SetCursorPos(bounds.L+(int)(25*GetDpiForWindow(h)/96),bounds.B-(int)(28*GetDpiForWindow(h)/96))) {
                     mouse_event(2,0,0,0,UIntPtr.Zero);
                     mouse_event(4,0,0,0,UIntPtr.Zero);
                     return;
@@ -208,23 +213,40 @@ public static class ShellSnapshot {
         try {
             Rect box;GetWindowRect(hwnd,out box);
             uint dpi=GetDpiForWindow(hwnd);
-            int point=((int)(16*dpi/96)<<16)|(box.R-box.L-(int)(18*dpi/96));
+            int point=((int)(13*dpi/96)<<16)|(box.R-box.L-(int)(18*dpi/96));
             SetCursorPos(box.L+(point&0xffff),box.T+(point>>16));
-            PostMessageW(hwnd,0x0200,UIntPtr.Zero,new IntPtr(point));
+            System.Threading.Thread.Sleep(120);
             PostMessageW(hwnd,0x0202,UIntPtr.Zero,new IntPtr(point));
         } finally { SetThreadDpiAwarenessContext(old); }
     }
     public static bool SquareCover(IntPtr hwnd) {
         Rect box;
-        return GetWindowRect(hwnd,out box) && box.R-box.L>=260 && box.R-box.L==box.B-box.T;
+        return GetWindowRect(hwnd,out box) && box.R-box.L==box.B-box.T &&
+               Math.Abs((box.R-box.L)*96-280*GetDpiForWindow(hwnd))<=96;
+    }
+    public static bool CompactIsland(IntPtr hwnd) {
+        Rect box;
+        var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            return GetWindowRect(hwnd,out box) && GetMonitorInfoW(MonitorFromWindow(hwnd,0),ref info) &&
+                   Math.Abs((box.B-box.T)*96-26*GetDpiForWindow(hwnd))<=96 &&
+                   box.T==info.Bounds.T+1 && box.L+box.R>info.Bounds.L+info.Bounds.R;
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+    public static void ClickLauncherBackground(IntPtr hwnd) {
+        PostMessageW(hwnd,0x0202,UIntPtr.Zero,new IntPtr((8<<16)|8));
     }
     public static bool Visible(IntPtr h) {return IsWindowVisible(h);}
-    public static void MoveOverIsland(IntPtr h) {
+    public static void OpenPlayer(IntPtr h) {
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
             Rect box;GetWindowRect(h,out box);
-            SetCursorPos((box.L+box.R)/2,(box.T+box.B)/2);
-            PostMessageW(h,0x0200,UIntPtr.Zero,new IntPtr(((box.B-box.T)/2<<16)|((box.R-box.L)/2)));
+            uint dpi=GetDpiForWindow(h);
+            int point=((int)(13*dpi/96)<<16)|(box.R-box.L-(int)(45*dpi/96));
+            SetCursorPos(box.L+(point&0xffff),box.T+(point>>16));
+            System.Threading.Thread.Sleep(120);
+            PostMessageW(h,0x0202,UIntPtr.Zero,new IntPtr(point));
         } finally { SetThreadDpiAwarenessContext(old); }
     }
     public static void LeaveIsland(IntPtr h) {
@@ -277,19 +299,18 @@ foreach ($mode in 'graceful','forced') {
         [ShellSnapshot]::RevealBars()
         Wait-Until { !(@([ShellSnapshot]::Bars()) -match ' True$') } 'Explorer reveal was not suppressed.'
         $compact = [ShellSnapshot]::WindowWidth($island)
-        if ($compact -lt 100) {throw 'Compact Island has an invalid width.'}
-        [ShellSnapshot]::MoveOverIsland($island)
-        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Hover did not expand the Island.'
-        [ShellSnapshot]::LeaveIsland($island)
-        Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Island did not return to its compact shape.'
-        [ShellSnapshot]::ClickIsland($island)
-        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Click did not expand the Island.'
+        if ($compact -lt 100 -or ![ShellSnapshot]::CompactIsland($island)) {
+            throw 'Compact Island is not at the top edge with the expected dimensions and alignment.'
+        }
+        [ShellSnapshot]::OpenPlayer($island)
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'The music controls button did not open the Island.'
         [ShellSnapshot]::ClickIsland($island)
         Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Second click did not collapse the Island.'
         [ShellSnapshot]::ClickCoverControl($island)
         Wait-Until { [ShellSnapshot]::SquareCover($island) } 'Cover control did not expand the Island into a square.'
         [ShellSnapshot]::ClickCoverControl($island)
         Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Cover control did not return to the compact Island.'
+        [ShellSnapshot]::LeaveIsland($island)
         if($TestTrayOverflow) {
             [ShellSnapshot]::ToggleTray()
             Wait-Until { [ShellSnapshot]::AppTrayVisible() } 'Glass tray did not open.'
@@ -334,8 +355,8 @@ foreach ($mode in 'graceful','forced') {
         if($startHost -and [ShellSnapshot]::NativeStartVisible($startHost.Id)) {
             throw 'Ctrl+Escape opened the Windows Start menu.'
         }
-        [ShellSnapshot]::CloseLauncher([ShellSnapshot]::Launcher())
-        Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Escape did not close the launcher after Ctrl+Escape.'
+        [ShellSnapshot]::ClickLauncherBackground([ShellSnapshot]::Launcher())
+        Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Clicking unused launcher background did not dismiss it.'
         Start-Sleep -Seconds 4
         $cpuBefore = @($session | ForEach-Object { $_.Refresh(); $_.TotalProcessorTime.TotalMilliseconds })
         $interval = [Diagnostics.Stopwatch]::StartNew()

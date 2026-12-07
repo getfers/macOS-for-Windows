@@ -140,6 +140,19 @@ class App {
         try {next.save();config_=std::move(next);PostMessageW(h_,msgWindows,0,0);}
         catch (...) {MessageBoxW(h_,L"Не удалось сохранить config.json.",L"macOS-for-Windows",MB_ICONERROR);}
     }
+    bool launcherOpen() const {return launcher_ && launcher_->visible();}
+    void updatePointer() {
+        POINT cursor{};
+        if(!GetCursorPos(&cursor)) return;
+        const bool launcherVisible=launcherOpen();
+        const bool keepDock=menu_ || launcherVisible || std::any_of(overlays_.begin(),overlays_.end(),[](const auto& o){
+            return (o->volumePanel() || o->notificationPanel() || o->trayPanel()) && IsWindowVisible(o->window());
+        });
+        for(auto& o:overlays_) o->pointer(cursor,keepDock,launcherVisible);
+    }
+    void raiseDockOverLauncher() {
+        if(launcherOpen()) for(auto& o:overlays_) if(o->isDock()) o->raise();
+    }
     void screens(bool force=false) {
         auto screens=monitors();
         POINT cursor{};
@@ -167,14 +180,16 @@ class App {
             std::optional<RECT> dockBounds;
             for(auto& o:overlays_) {
                 o->moveTo(m,dockBounds);
-                o->visibility(fg);
+                o->setDockAutoHide(config_.dockAutoHide);
+                o->visibility(fg,launcherOpen());
                 if(o->isDock()) {
                     RECT bounds{};
                     if(GetWindowRect(o->window(),&bounds)) dockBounds=bounds;
                 }
                 if(changedMonitor) o->fadeIn();
             }
-            if(launcher_ && launcher_->visible()) launcher_->moveTo(m);
+            if(launcherOpen()) launcher_->moveTo(m);
+            raiseDockOverLauncher();updatePointer();
             gpu_->commit();
             return;
         }
@@ -188,7 +203,11 @@ class App {
         overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::volume,actions));
         overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::notifications,actions));
         overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::tray,actions));
-        for(auto& o:overlays_) o->visibility(fg);
+        for(auto& o:overlays_) {
+            o->setDockAutoHide(config_.dockAutoHide);
+            o->visibility(fg,launcherOpen());
+        }
+        updatePointer();
         updateWeather();
         gpu_->releaseScratch();
     }
@@ -196,7 +215,8 @@ class App {
         entries_=tracker_.collect(config_.pins);
         gpu_->prune(entries_);
         auto fg=GetForegroundWindow();
-        for (auto& o : overlays_) {o->updateApps(entries_);o->visibility(fg);}
+        for(auto& o:overlays_) {o->updateApps(entries_);o->visibility(fg,launcherOpen());}
+        updatePointer();
     }
     void clock() {
         KillTimer(h_,1);
@@ -299,6 +319,18 @@ class App {
             if (LOWORD(w)==openLauncher && launcher_) {
                 screens();
                 if(!layout_.empty()) launcher_->toggle(layout_.front());
+                raiseDockOverLauncher();updatePointer();
+            }
+            if(LOWORD(w)==toggleDockAutoHide) {
+                try {
+                    Config next=config_;
+                    next.dockAutoHide=!next.dockAutoHide;
+                    next.save();config_=std::move(next);
+                    for(auto& o:overlays_) o->setDockAutoHide(config_.dockAutoHide);
+                    updatePointer();
+                } catch (...) {
+                    MessageBoxW(h_,L"Не удалось сохранить config.json.",L"macOS-for-Windows",MB_ICONERROR);
+                }
             }
             if (LOWORD(w)==exitApp) PostMessageW(h_,WM_CLOSE,0,0);
             if (LOWORD(w)==openConfig) ShellExecuteW(nullptr,L"open",Config::directory().c_str(),nullptr,nullptr,SW_SHOW);
@@ -319,7 +351,7 @@ class App {
             const double now=frameTime()+(w?0.:1.);
             bool moving=animator_ && animator_->frame(now);
             if(launcher_ && launcher_->frame(now)) moving=true;
-            for(auto& overlay:overlays_) if(overlay->islandFrame(now)) moving=true;
+            for(auto& overlay:overlays_) if(overlay->frame(now)) moving=true;
             if(moving) frames_->request();
             return 0;
         }
@@ -344,7 +376,8 @@ class App {
                 if(layout_.empty() || MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY)!=layout_.front().handle)
                     screens();
             }
-            if(w==8 && glass_ && ((launcher_ && launcher_->visible()) ||
+            if(w==8) updatePointer();
+            if(w==8 && glass_ && (launcherOpen() ||
                 std::any_of(overlays_.begin(),overlays_.end(),[](const auto& o){return IsWindowVisible(o->window());}))) {
                 glass_->poll();
                 for(auto& o:overlays_) o->backdrop();

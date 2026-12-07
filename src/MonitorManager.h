@@ -11,3 +11,4 @@ std::vector<Monitor> monitors();
 RECT relocateWork(const RECT& saved, const RECT& oldBounds, const RECT& newBounds);
 RECT restoreInsets(RECT current, const RECT& applied, const RECT& original);
 bool coversMonitor(HWND window, const Monitor& monitor);
+bool coversDock(HWND window,const Monitor& monitor,const RECT& dock);
