@@ -5,8 +5,12 @@
 #include <mutex>
 
 class Launcher {
+    enum class Category {
+        other, productivity, utilities, developer, games, entertainment, creativity, accessibility, reading, count
+    };
     struct AppItem {
         std::wstring name,path,searchName;
+        Category category;
         ComPtr<ID2D1Bitmap1> bitmap;
     };
     struct Load {
@@ -28,16 +32,35 @@ class Launcher {
     Layer panel_;
     std::vector<AppItem> items_;
     std::vector<size_t> visible_;
+    std::array<std::vector<size_t>,static_cast<size_t>(Category::count)> groups_;
     std::wstring query_;
     size_t page_{};
+    bool categoryView_{true};
+    std::optional<Category> category_;
     float width_{}, height_{};
-    int columns_{}, rows_{};
-    static constexpr float gridTop_=62, rowHeight_=92, gridInset_=25;
+    int columns_{};
+    static constexpr float gridTop_=62, rowHeight_=92, gridInset_=25, sectionHeader_=25;
     bool closing_{},moving_{};
     double started_{};
     float opacity_{},from_{},to_{};
     ComPtr<IDCompositionEffectGroup> effect_;
     static std::vector<AppItem> enumerate(std::stop_token);
+    static Category classify(std::wstring metadata);
+    bool showingCategories() const {return categoryView_ && !category_ && query_.empty();}
+    int categoryColumns() const;
+    size_t categoryCapacity() const;
+    size_t pageCount() const;
+    float appGridTop() const {return gridTop_+(category_?sectionHeader_:0);}
+    float appRowHeight() const {return category_?85.f:rowHeight_;}
+    size_t appCapacity() const;
+    D2D1_RECT_F searchField() const;
+    D2D1_RECT_F viewButton() const;
+    D2D1_RECT_F categoryCell(size_t slot) const;
+    void drawCategories();
+    void openCategory(Category);
+    void goBack();
+    void place(const Monitor&,int dockTop);
+    void focusSearch();
     void draw();
     void fade(float from,float to);
     void close();
@@ -48,6 +71,7 @@ public:
     Launcher(Renderer&,Glass&,HWND);
     ~Launcher();
     void toggle(const Monitor&,int dockTop);
+    void moveTo(const Monitor&,int dockTop);
     void hide();
     void prepare();
     void backdrop();

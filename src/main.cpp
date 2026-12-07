@@ -17,13 +17,22 @@ constexpr UINT winReleased=WM_APP+21;
 // Consume both edges and autorepeat. Overlapping Win keys share one gesture.
 LRESULT CALLBACK startKey(int code,WPARAM event,LPARAM data) {
     static unsigned held{};
+    static bool startEscape{};
     if(code!=HC_ACTION) return CallNextHookEx(nullptr,code,event,data);
     const auto& key=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
     if((key.flags & LLKHF_INJECTED) && key.dwExtraInfo==replayMarker)
         return CallNextHookEx(nullptr,code,event,data);
+    const bool down=event==WM_KEYDOWN || event==WM_SYSKEYDOWN;
+    if(key.vkCode==VK_ESCAPE && (startEscape || (down && GetAsyncKeyState(VK_CONTROL)<0))) {
+        if(down && !startEscape) {
+            if(auto h=mainWindow.load()) PostMessageW(h,WM_COMMAND,openLauncher,0);
+        }
+        startEscape=down;
+        return 1;
+    }
     const unsigned bit=key.vkCode==VK_LWIN?1u:key.vkCode==VK_RWIN?2u:0u;
     if(!bit) return CallNextHookEx(nullptr,code,event,data);
-    if(event==WM_KEYDOWN || event==WM_SYSKEYDOWN) {
+    if(down) {
         const bool first=held==0;
         held|=bit;
         if(first) {
@@ -104,6 +113,13 @@ class App {
             return;
         }
     }
+    int dockTop(const Monitor& display) const {
+        for(const auto& overlay:overlays_) {
+            RECT bounds{};
+            if(overlay->isDock() && GetWindowRect(overlay->window(),&bounds)) return bounds.top;
+        }
+        return display.bounds.bottom-px(80,display.dpi);
+    }
 
     void tray() {
         NOTIFYICONDATAW ni{sizeof(ni)}; ni.hWnd=h_; ni.uID=1;
@@ -137,41 +153,52 @@ class App {
         POINT cursor{};
         GetCursorPos(&cursor);
         auto selected=MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY);
-        const bool panelOpen=(launcher_ && launcher_->visible()) || std::any_of(overlays_.begin(),overlays_.end(),
-            [](const auto& o){return !o->isDock() && o->blocksMonitorSwitch();});
-        if((panelOpen || menu_) && !layout_.empty() &&
-           std::any_of(screens.begin(),screens.end(),[&](const auto& m){return m.handle==layout_.front().handle;}))
-            selected=layout_.front().handle;
         std::erase_if(screens,[&](const Monitor& m){return m.handle!=selected;});
         bool same=screens.size()==layout_.size() && std::equal(screens.begin(),screens.end(),layout_.begin(),[](auto& a,auto& b){
-            return a.device==b.device && EqualRect(&a.bounds,&b.bounds) && a.dpi==b.dpi && a.primary==b.primary;
+            return a.handle==b.handle && a.device==b.device && EqualRect(&a.bounds,&b.bounds) &&
+                   a.dpi==b.dpi && a.primary==b.primary;
         });
         if (same && !force) return;
         const bool changedMonitor=!layout_.empty() && layout_.front().handle!=selected;
-        if(launcher_) launcher_->hide();
         animator_=std::make_unique<WindowAnimator>(h_,*gpu_);
-        overlays_.clear();layout_=std::move(screens);
-        if(!layout_.empty()) glass_->connect(layout_.front().handle);
+        layout_=std::move(screens);
+        if(layout_.empty()) {
+            if(launcher_) launcher_->hide();
+            overlays_.clear();
+            glass_->connect(nullptr);
+            return;
+        }
+        auto& m=layout_.front();
+        glass_->connect(m.handle);
+        auto fg=GetForegroundWindow();
+        if(!overlays_.empty()) {
+            std::optional<RECT> dockBounds;
+            for(auto& o:overlays_) {
+                o->moveTo(m,dockBounds);
+                o->visibility(fg);
+                if(o->isDock()) {
+                    RECT bounds{};
+                    if(GetWindowRect(o->window(),&bounds)) dockBounds=bounds;
+                }
+                if(changedMonitor) o->fadeIn();
+            }
+            if(launcher_ && launcher_->visible()) launcher_->moveTo(m,dockTop(m));
+            gpu_->commit();
+            return;
+        }
         Actions actions{h_,[this](auto& p,bool a){pin(p,a);},
             [this](MediaCommand c){media_->command(c);},
             [this](int value){media_->setVolume(value);}};
-        for (auto& m : layout_) {
-            auto dock=std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::dock,actions);
-            dock->updateApps(entries_);overlays_.push_back(std::move(dock));
-            auto island=std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::island,actions);
-            island->updateMedia(media_->snapshot());overlays_.push_back(std::move(island));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::volume,actions));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::notifications,actions));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::tray,actions));
-        }
-        auto fg=GetForegroundWindow();
-        for (auto& o : overlays_) {
-            o->visibility(fg);
-            if(changedMonitor) {o->backdrop();o->fadeIn();}
-        }
+        auto dock=std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::dock,actions);
+        dock->updateApps(entries_);overlays_.push_back(std::move(dock));
+        auto island=std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::island,actions);
+        island->updateMedia(media_->snapshot());overlays_.push_back(std::move(island));
+        overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::volume,actions));
+        overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::notifications,actions));
+        overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::tray,actions));
+        for(auto& o:overlays_) o->visibility(fg);
         updateWeather();
         gpu_->releaseScratch();
-        guard_.select(selected);
     }
     void windows() {
         entries_=tracker_.collect(config_.pins);
@@ -278,18 +305,8 @@ class App {
                 for(auto& o:overlays_) if(o->display()==display && o->volumePanel()) {anchorPopup(*o);o->showVolume();}
             }
             if (LOWORD(w)==openLauncher && launcher_) {
-                auto it=layout_.begin();
-                if(it!=layout_.end()) {
-                    int dockTop=it->bounds.bottom-px(80,it->dpi);
-                    for(const auto& overlay:overlays_) {
-                        RECT bounds{};
-                        if(overlay->isDock() && overlay->display()==it->handle && GetWindowRect(overlay->window(),&bounds)) {
-                            dockTop=bounds.top;
-                            break;
-                        }
-                    }
-                    launcher_->toggle(*it,dockTop);
-                }
+                screens();
+                if(!layout_.empty()) launcher_->toggle(layout_.front(),dockTop(layout_.front()));
             }
             if (LOWORD(w)==exitApp) PostMessageW(h_,WM_CLOSE,0,0);
             if (LOWORD(w)==openConfig) ShellExecuteW(nullptr,L"open",Config::directory().c_str(),nullptr,nullptr,SW_SHOW);
@@ -397,7 +414,7 @@ public:
         SetTimer(h_,7,15*60*1000,nullptr);
         refreshWeather();
         power_=RegisterPowerSettingNotification(h_,&GUID_BATTERY_PERCENTAGE_REMAINING,DEVICE_NOTIFY_WINDOW_HANDLE);
-        guard_.start(singleton,layout_.empty()?nullptr:layout_.front().handle); restoreEvent=guard_.stopSignal();
+        guard_.start(singleton); restoreEvent=guard_.stopSignal();
         startHook_=SetWindowsHookExW(WH_KEYBOARD_LL,startKey,GetModuleHandleW(nullptr),0);
         require(startHook_!=nullptr);
         require(RegisterWaitForSingleObject(&guardWait_,guard_.process(),[](PVOID p,BOOLEAN){

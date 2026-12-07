@@ -1,6 +1,6 @@
 # macOS-for-Windows
 
-A native x64 desktop overlay for Windows 11. The Dock and its panels follow the pointer across monitors. Windows taskbars and work areas remain active on the other displays. An open launcher or Dock panel holds the overlay on its current display.
+A native x64 desktop overlay for Windows 11. The Dock and its panels follow the pointer across monitors, including while the launcher is open. Windows taskbars are hidden on all displays for the session.
 
 ## Run
 
@@ -20,7 +20,7 @@ For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup crea
 | Drop an EXE or an application shortcut onto a Dock | Pin its executable on the Dock |
 | Scroll a crowded Dock | Page through the applications that fit on that monitor |
 | Press either Win key or click the Dock grid | Open the installed-app launcher |
-| Type in the launcher | Filter installed desktop and packaged apps using Windows AppsFolder |
+| Type in the launcher | Search installed desktop and packaged apps across all categories |
 | Press Enter or click a result | Launch that app |
 | Click the input indicator or speaker in the Dock | Cycle the focused window's input layout or open the volume mixer |
 | Click the bell or date in the Dock | Open the notification panel and launch Windows Notification Center |
@@ -54,7 +54,7 @@ The glass panels sample the active monitor through DXGI. A D3D11 shader uses a r
 
 ## Session recovery
 
-The UI starts a second instance of the same executable in recovery mode. Only that instance changes Explorer. It snapshots the active display’s taskbar visibility and working rectangle. On monitor changes it restores the old display before applying the overlay work area to the new one. It watches an inherited process handle and restores the last active display on exit. Global autohide stays in its existing state. A WinEvent callback hides the active taskbar if Explorer brings it back. The callback follows Explorer’s show operation, so a transient Explorer frame is possible.
+The UI starts a second instance of the same executable in recovery mode. Only that instance changes Explorer. It saves taskbar visibility and work areas for every connected display and restores them on exit. Pointer movement only repositions the overlay. Global autohide stays in its existing state. WinEvent callbacks hide taskbars and the native Start menu when Explorer tries to show them. The callbacks run after Windows posts visibility events, so a transient Explorer frame is possible if another process opens Start directly.
 
 A normal exit wakes the helper and waits for restoration. If Task Manager terminates the **UI process alone**, the process handle signals independently of destructors, exception handlers or the message loop. Both processes exit after restoration. There is no Windows service or scheduled task. An explicit installer sign-in option and the JSON preferences are persistent by design.
 

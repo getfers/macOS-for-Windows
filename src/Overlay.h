@@ -24,6 +24,15 @@ class Overlay {
     float islandExpansion_{}, islandFrom_{};
     double islandEpoch_{};
     bool islandMoving_{};
+    struct IslandControls {
+        int hover{-1}, pressed{-1};
+        bool dragging{};
+        std::optional<int> requested;
+        double requestedAt{}, lastFrame{};
+        std::array<float,3> emphasis{};
+        float volume{};
+        Layer layer;
+    } islandControls_;
     HWND hwnd_{};
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> root_;
@@ -67,9 +76,16 @@ class Overlay {
     static LRESULT CALLBACK proc(HWND,UINT,WPARAM,LPARAM);
     LRESULT message(UINT,WPARAM,LPARAM);
     void position();
+    void sizeIslandClip();
     void region();
     void dock();
     void islandContent();
+    void drawIslandControls();
+    bool islandControlsFrame(double now);
+    bool controlsVisible() const {return islandOpen_ && islandExpansion_==1;}
+    int islandButton(float,float) const;
+    void updateIslandVolume(float x);
+    void animateIslandControls();
     void expandIsland(bool open);
 
     void hover(float x);
@@ -83,6 +99,7 @@ public:
     ~Overlay();
     float glassRadius() const;
     void backdrop();
+    void moveTo(const Monitor&,std::optional<RECT> dockBounds={});
     void updateApps(const std::vector<Entry>&);
     void updateMedia(const NowPlaying&);
     void clock();
@@ -95,7 +112,6 @@ public:
     bool notificationPanel() const { return notifications(); }
     bool trayPanel() const { return kind_==OverlayKind::tray; }
     bool isDock() const { return kind_==OverlayKind::dock; }
-    bool blocksMonitorSwitch() const {return popup() && IsWindowVisible(hwnd_);}
     void fadeIn();
     HWND window() const { return hwnd_; }
     void showVolume();

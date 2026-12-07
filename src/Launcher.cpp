@@ -11,6 +11,47 @@ std::wstring fold(std::wstring text) {
     if (!text.empty()) CharLowerBuffW(text.data(),static_cast<DWORD>(text.size()));
     return text;
 }
+constexpr const wchar_t* categoryNames[]{
+    L"Другое",L"Производительность",L"Служебные программы",
+    L"Средства разработчика",L"Игры",L"Развлечения",
+    L"Креативность",L"Специальные возможности",L"Информация и чтение"
+};
+constexpr auto ink=D2D1_COLOR_F{.94f,.97f,1,1};
+bool contains(D2D1_RECT_F bounds,float x,float y) {
+    return x>=bounds.left && x<bounds.right && y>=bounds.top && y<bounds.bottom;
+}
+void glassTile(Renderer& gpu,D2D1_RECT_F bounds,float radius,float opacity=.11f) {
+    gpu.rounded(bounds,radius,D2D1::ColorF(1,1,1,opacity));
+    gpu.rounded(bounds,radius,D2D1::ColorF(1,1,1,.20f),true);
+}
+}
+Launcher::Category Launcher::classify(std::wstring metadata) {
+    metadata=fold(std::move(metadata));
+    auto any=[&](std::initializer_list<std::wstring_view> words) {
+        return std::any_of(words.begin(),words.end(),[&](auto word){return metadata.find(word)!=std::wstring::npos;});
+    };
+    if(any({L"accessibility",L"ease of access",L"narrator",L"magnifier",L"onscreen keyboard",
+            L"on-screen keyboard",L"nvda",L"специальные возможности",L"экранная лупа",L"экранный диктор",L"экранная клавиатура"}))
+        return Category::accessibility;
+    if(any({L"developer",L"visual studio",L"vscode",L"windows terminal",L"powershell",L"python",L"github",
+            L"docker",L"jetbrains",L"arduino",L"mingw",L"android studio",L"командная строка",L"терминал",L"разработчик"}))
+        return Category::developer;
+    if(any({L"steam",L"xbox",L"epic games",L"gog galaxy",L"minecraft",L"roblox",L"solitaire",L"gamebar",
+            L"games",L"gaming",L"игры",L"пасьянс"})) return Category::games;
+    if(any({L"creative",L"photoshop",L"illustrator",L"gimp",L"blender",L"inkscape",L"krita",L"paint",
+            L"photos",L"photo",L"camera",L"obs studio",L"audacity",L"davinci",L"фотограф",L"камера",L"рисован"}))
+        return Category::creativity;
+    if(any({L"entertainment",L"spotify",L"netflix",L"youtube",L"vlc",L"media player",L"music",
+            L"video",L"cinema",L"музык",L"видео",L"кино",L"проигрыватель"})) return Category::entertainment;
+    if(any({L"news",L"reader",L"kindle",L"calibre",L"wikipedia",L"firefox",L"chrome",L"brave",
+            L"msedge",L"browser",L"librewolf",L"новости",L"чтение",L"справка",L"браузер"})) return Category::reading;
+    if(any({L"productivity",L"office",L"microsoft word",L"excel",L"powerpoint",L"onenote",L"outlook",
+            L"notepad",L"notion",L"calendar",L"mail",L"teams",L"slack",L"telegram",L"discord",
+            L"календар",L"почта",L"блокнот",L"заметки"})) return Category::productivity;
+    if(any({L"utilities",L"system tools",L"calculator",L"explorer",L"settings",L"task manager",L"security",
+            L"winrar",L"7-zip",L"nvidia",L"snipping",L"powertoys",L"калькулятор",L"проводник",L"параметры",
+            L"диспетчер задач",L"безопасность",L"служебные",L"ножницы"})) return Category::utilities;
+    return Category::other;
 }
 Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host)
     : load_(std::make_shared<Load>()),host_(host),renderer_(renderer),glass_(glass) {
@@ -25,12 +66,23 @@ Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host)
             load->ready=items;
         }
         PostMessageW(host,msgLauncherReady,0,0);
-        for(size_t start=0;start<items.size() && !stop.stop_requested();start+=12) {
+        std::array<size_t,size_t(Category::count)> previewCount{};
+        std::vector<size_t> preview,remaining;
+        // Make the nine cards useful as soon as possible. Each card can show
+        // up to seven icons before the rest of the catalog becomes available.
+        for(size_t i=0;i<items.size();++i) {
+            if(previewCount[size_t(items[i].category)]++<7) preview.push_back(i);
+            else remaining.push_back(i);
+        }
+        preview.insert(preview.end(),remaining.begin(),remaining.end());
+        for(size_t start=0;start<preview.size() && !stop.stop_requested();start+=12) {
             std::vector<std::pair<size_t,std::shared_ptr<void>>> batch;
-            const auto end=std::min(start+12,items.size());
-            for(size_t i=start;i<end && !stop.stop_requested();++i)
-                if(auto icon=Renderer::loadShellIcon(items[i].path))
-                    batch.emplace_back(i,std::shared_ptr<void>(icon,[](void* h){DestroyIcon(static_cast<HICON>(h));}));
+            const auto end=std::min(start+12,preview.size());
+            for(size_t i=start;i<end && !stop.stop_requested();++i) {
+                const auto index=preview[i];
+                if(auto icon=Renderer::loadShellIcon(items[index].path))
+                    batch.emplace_back(index,std::shared_ptr<void>(icon,[](void* h){DestroyIcon(static_cast<HICON>(h));}));
+            }
             if(batch.empty()) continue;
             {
                 std::lock_guard lock(load->lock);
@@ -50,13 +102,26 @@ std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
     std::set<std::wstring> known;
     auto add=[&](const std::wstring& name,const std::wstring& path,IShellItem* item) {
         auto key=fold(path);
+        std::wstring metadata=name+L" "+path;
         ComPtr<IShellItem2> details;
         PWSTR id{};
         if(item && SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&details))) &&
            SUCCEEDED(details->GetString(PKEY_AppUserModel_ID,&id)) && id && *id)
+        {
             key=L"appid:"+fold(id);
+            metadata+=L" "+std::wstring(id);
+        }
         CoTaskMemFree(id);
-        if(known.insert(key).second) items.push_back({name,path,fold(name),{}});
+        if(!known.insert(key).second) return;
+        PROPVARIANT categories{};
+        if(details && SUCCEEDED(details->GetProperty(PKEY_Category,&categories))) {
+            if(categories.vt==(VT_VECTOR|VT_LPWSTR)) {
+                for(ULONG i=0;i<categories.calpwstr.cElems;++i)
+                    if(auto tag=categories.calpwstr.pElems[i]) metadata+=L" "+std::wstring(tag);
+            } else if(categories.vt==VT_LPWSTR && categories.pwszVal) metadata+=L" "+std::wstring(categories.pwszVal);
+        }
+        PropVariantClear(&categories);
+        items.push_back({name,path,fold(name),classify(std::move(metadata)),{}});
     };
     for (ComPtr<IShellItem> item;!stop.stop_requested() && apps && apps->Next(1,item.ReleaseAndGetAddressOf(),nullptr)==S_OK;) {
         PWSTR name{},path{};
@@ -100,15 +165,18 @@ void Launcher::prepare() {
         if(load_->ready) {
             items_=std::move(*load_->ready);
             load_->ready.reset();
+            for(auto& group:groups_) group.clear();
+            for(size_t i=0;i<items_.size();++i) groups_[size_t(items_[i].category)].push_back(i);
             loaded_=redraw=true;
         }
         icons.swap(load_->icons);
     }
-    const auto start=visible_.begin()+std::min(page_*columns_*rows_,visible_.size());
-    const auto end=visible_.begin()+std::min((page_+1)*columns_*rows_,visible_.size());
+    const auto capacity=appCapacity();
+    const auto start=visible_.begin()+std::min(page_*capacity,visible_.size());
+    const auto end=visible_.begin()+std::min((page_+1)*capacity,visible_.size());
     for(auto& [index,icon]:icons) {
         items_[index].bitmap=renderer_.iconBitmap(CopyIcon(static_cast<HICON>(icon.get())));
-        redraw=redraw || std::find(start,end,index)!=end;
+        redraw=redraw || showingCategories() || std::find(start,end,index)!=end;
     }
     if(visible() && redraw) draw();
 }
@@ -130,19 +198,32 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
         check(target_->SetRoot(root_.Get()));
     }
     closing_=false;
-    query_.clear();page_=0;monitor_=monitor;
+    query_.clear();category_.reset();page_=0;
+    place(monitor,dockTop);
+    draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
+    ShowWindow(window_,SW_SHOW);
+    focusSearch();
+}
+void Launcher::place(const Monitor& monitor,int dockTop) {
+    monitor_=monitor;
     const auto& b=monitor.bounds;
     const int bottom=dockTop-14;
     layoutDpi_=monitor.dpi;
     width_=std::min(680.f,(b.right-b.left)*96.f/layoutDpi_-24);
     height_=std::min(460.f,(bottom-b.top)*96.f/layoutDpi_-12);
     columns_=std::clamp(int((width_-2*gridInset_)/90),1,6);
-    rows_=std::clamp(int((height_-gridTop_-28)/rowHeight_),1,4);
     int w=px(width_,layoutDpi_),h=px(height_,layoutDpi_);
     require(SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,bottom-h,w,h,SWP_NOACTIVATE));
     glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
-    draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
-    ShowWindow(window_,SW_SHOW);
+}
+void Launcher::moveTo(const Monitor& monitor,int dockTop) {
+    if(!visible()) return;
+    const bool focused=GetForegroundWindow()==window_;
+    place(monitor,dockTop);
+    draw();
+    if(focused && !closing_) focusSearch();
+}
+void Launcher::focusSearch() {
     if(!SetForegroundWindow(window_) || GetForegroundWindow()!=window_) {
         const DWORD ourThread=GetCurrentThreadId();
         const DWORD foregroundThread=GetWindowThreadProcessId(GetForegroundWindow(),nullptr);
@@ -156,42 +237,117 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
     }
     if(GetForegroundWindow()==window_) SetFocus(window_);
 }
+int Launcher::categoryColumns() const {
+    return std::clamp(int((width_-2*gridInset_)/134),1,3);
+}
+size_t Launcher::categoryCapacity() const {
+    return size_t(categoryColumns()*std::clamp(int((height_-gridTop_-27)/120),1,3));
+}
+size_t Launcher::appCapacity() const {
+    if(!columns_) return 0;
+    return size_t(columns_*std::clamp(int((height_-appGridTop()-26)/appRowHeight()),1,4));
+}
+size_t Launcher::pageCount() const {
+    const auto capacity=showingCategories()?categoryCapacity():appCapacity();
+    const size_t total=showingCategories()?groups_.size():visible_.size();
+    return capacity?std::max(size_t(1),(total+capacity-1)/capacity):1;
+}
+D2D1_RECT_F Launcher::viewButton() const {
+    return rect(width_-195,29,width_-26,56);
+}
+D2D1_RECT_F Launcher::searchField() const {
+    return rect(26,29,viewButton().left-10,56);
+}
+D2D1_RECT_F Launcher::categoryCell(size_t slot) const {
+    const auto columns=categoryColumns();
+    const float step=(width_-2*gridInset_)/columns;
+    const float x=gridInset_+float(slot%columns)*step,y=gridTop_+float(slot/columns)*120;
+    return rect(x+7,y,x+step-7,y+93);
+}
+void Launcher::drawCategories() {
+    const size_t capacity=categoryCapacity();
+    for(size_t n=0;n<capacity && page_*capacity+n<groups_.size();++n) {
+        const auto i=page_*capacity+n;
+        const auto bounds=categoryCell(n);
+        const auto& group=groups_[i];
+        glassTile(renderer_,bounds,19,group.empty()?.06f:.12f);
+        const float middle=(bounds.left+bounds.right)/2;
+        constexpr float cell=36, pitch=42;
+        for(size_t slot=0;slot<std::min(group.size(),size_t(4));++slot) {
+            const float x=middle-39+float(slot%2)*pitch,y=bounds.top+8+float(slot/2)*pitch;
+            if(slot==3 && group.size()>4) {
+                glassTile(renderer_,rect(x,y,x+cell,y+cell),8,.12f);
+                for(size_t mini=0;mini<4 && mini+3<group.size();++mini) {
+                    const auto& icon=items_[group[mini+3]].bitmap;
+                    const float mx=x+4+float(mini%2)*15,my=y+4+float(mini/2)*15;
+                    if(icon) renderer_.dc->DrawBitmap(icon.Get(),rect(mx,my,mx+13,my+13));
+                }
+            } else if(const auto& icon=items_[group[slot]].bitmap)
+                renderer_.dc->DrawBitmap(icon.Get(),rect(x+2,y+2,x+cell-2,y+cell-2));
+        }
+        renderer_.text(categoryNames[i],rect(bounds.left-4,bounds.bottom+1,bounds.right+4,bounds.bottom+23),
+                       12,group.empty()?D2D1::ColorF(.82f,.86f,.93f):ink,true,true);
+    }
+}
+void Launcher::openCategory(Category category) {
+    category_=category;
+    page_=0;
+    draw();
+}
+void Launcher::goBack() {
+    category_.reset();
+    query_.clear();
+    page_=0;
+    draw();
+}
 void Launcher::draw() {
     const auto term=fold(query_);
     visible_.clear();
     for(size_t i=0;i<items_.size();++i)
-        if(items_[i].searchName.find(term)!=std::wstring::npos) visible_.push_back(i);
-    const auto capacity=size_t(columns_*rows_);
-    page_=std::min(page_,visible_.empty()?0:(visible_.size()-1)/capacity);
+        if((!term.empty() || !category_ || items_[i].category==*category_) &&
+           items_[i].searchName.find(term)!=std::wstring::npos) visible_.push_back(i);
+    const auto capacity=appCapacity();
+    page_=std::min(page_,pageCount()-1);
     if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
     panel_=renderer_.layer(px(width_,layoutDpi_),px(height_,layoutDpi_),layoutDpi_,[&]{
-        auto ink=D2D1::ColorF(.94f,.97f,1);
-        renderer_.rounded(rect(42,29,width_-42,56),13.5f,D2D1::ColorF(1,1,1,.12f));
-        renderer_.text(L"\uE721",rect(59,29,81,56),15,ink,false,false,true);
-        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(94,29,width_-56,56),14,ink);
-        const float cell=(width_-2*gridInset_)/columns_;
-        const float iconHalf=21.f*monitor_.dpi/layoutDpi_;
-        const float captionSize=12.f*monitor_.dpi/layoutDpi_;
-        for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
-            const auto& app=items_[visible_[page_*capacity+n]];
-            float left=gridInset_+float(n%columns_)*cell,top=gridTop_+float(n/columns_)*rowHeight_;
-            float middle=left+cell/2;
-            const float iconTop=top+24-iconHalf;
-            if(app.bitmap) renderer_.dc->DrawBitmap(app.bitmap.Get(),rect(middle-iconHalf,iconTop,middle+iconHalf,iconTop+2*iconHalf));
-            auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
-            if(cutoff!=std::wstring::npos) {
-                renderer_.text(app.name.substr(0,cutoff),rect(left+4,top+46,left+cell-4,top+60),captionSize,ink,false,true);
-                auto line=app.name.substr(cutoff+1);
-                if(line.size()>18) line=line.substr(0,17)+L"…";
-                renderer_.text(line,rect(left+4,top+60,left+cell-4,top+74),captionSize,ink,false,true);
-            } else {
-                auto label=app.name.size()>18?app.name.substr(0,17)+L"…":app.name;
-                renderer_.text(label,rect(left+4,top+46,left+cell-4,top+66),captionSize,ink,false,true);
-            }
+        const auto view=viewButton();
+        glassTile(renderer_,searchField(),13.5f);
+        renderer_.text(L"\uE721",rect(38,29,60,56),15,ink,false,false,true);
+        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(64,29,view.left-18,56),14,ink);
+        glassTile(renderer_,view,13.5f);
+        renderer_.text(categoryView_?L"Вид: Категория":L"Вид: Список",view,12,ink,true,true);
+        if(category_) {
+            glassTile(renderer_,rect(26,64,100,83),9);
+            renderer_.text(L"‹  Все",rect(26,64,100,83),12,ink,true,true);
+            renderer_.text(query_.empty()?categoryNames[size_t(*category_)]:L"Результаты поиска",
+                           rect(113,61,width_-26,86),16,ink,true);
         }
-        if(visible_.empty()) renderer_.text(loaded_?L"Приложения не найдены":L"Загрузка приложений…",rect(25,92,width_-25,141),16,ink);
-        if(visible_.size()>capacity) {
-            auto pages=std::to_wstring(page_+1)+L" / "+std::to_wstring((visible_.size()+capacity-1)/capacity);
+        if(showingCategories() && loaded_) drawCategories();
+        else {
+            const float cell=(width_-2*gridInset_)/columns_;
+            const float iconHalf=21.f*monitor_.dpi/layoutDpi_;
+            const float captionSize=12.f*monitor_.dpi/layoutDpi_;
+            for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
+                const auto& app=items_[visible_[page_*capacity+n]];
+                float left=gridInset_+float(n%columns_)*cell,top=appGridTop()+float(n/columns_)*appRowHeight();
+                float middle=left+cell/2;
+                const float iconTop=top+24-iconHalf;
+                if(app.bitmap) renderer_.dc->DrawBitmap(app.bitmap.Get(),rect(middle-iconHalf,iconTop,middle+iconHalf,iconTop+2*iconHalf));
+                auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
+                if(cutoff!=std::wstring::npos) {
+                    renderer_.text(app.name.substr(0,cutoff),rect(left+4,top+46,left+cell-4,top+60),captionSize,ink,false,true);
+                    auto line=app.name.substr(cutoff+1);
+                    if(line.size()>18) line=line.substr(0,17)+L"…";
+                    renderer_.text(line,rect(left+4,top+60,left+cell-4,top+74),captionSize,ink,false,true);
+                } else {
+                    auto label=app.name.size()>18?app.name.substr(0,17)+L"…":app.name;
+                    renderer_.text(label,rect(left+4,top+46,left+cell-4,top+66),captionSize,ink,false,true);
+                }
+            }
+            if(visible_.empty()) renderer_.text(loaded_?L"Приложения не найдены":L"Загрузка приложений…",rect(25,92,width_-25,141),16,ink);
+        }
+        if(pageCount()>1) {
+            auto pages=std::to_wstring(page_+1)+L" / "+std::to_wstring(pageCount());
             renderer_.text(pages,rect(width_-95,height_-29,width_-12,height_-4),13,ink);
         }
     });
@@ -256,10 +412,10 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
     switch(msg) {
     case WM_NCHITTEST:return glassHitTest(window_,l,28);
     case WM_ACTIVATE:if(LOWORD(w)==WA_INACTIVE && IsWindowVisible(window_)) close();return 0;
-    case WM_DPICHANGED:hide();return 0;
+    case WM_DPICHANGED:PostMessageW(host_,msgDisplays,0,0);return 0;
     case WM_KEYDOWN:
-        if(w==VK_ESCAPE) close();
-        if(w==VK_RETURN) launch(page_*columns_*rows_);
+        if(w==VK_ESCAPE) {if(category_) goBack();else close();}
+        if(w==VK_RETURN && !showingCategories()) launch(page_*appCapacity());
         if(w==VK_NEXT || w==VK_PRIOR) {if(w==VK_NEXT) ++page_;else if(page_) --page_;draw();}
         return 0;
     case WM_CHAR:
@@ -273,11 +429,27 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
         if(GET_WHEEL_DELTA_WPARAM(w)<0) ++page_;
         else if(page_) --page_;
         draw();return 0;
+    case WM_LBUTTONDOWN:
+        if(contains(searchField(),GET_X_LPARAM(l)*96.f/layoutDpi_,GET_Y_LPARAM(l)*96.f/layoutDpi_))
+            focusSearch();
+        return 0;
     case WM_LBUTTONUP:{
         float x=GET_X_LPARAM(l)*96.f/layoutDpi_,y=GET_Y_LPARAM(l)*96.f/layoutDpi_;
-        if(x>=gridInset_ && x<width_-gridInset_ && y>=gridTop_ && y<gridTop_+rows_*rowHeight_) {
-            size_t row=size_t((y-gridTop_)/rowHeight_),column=size_t((x-gridInset_)*columns_/(width_-2*gridInset_));
-            launch(page_*columns_*rows_+row*columns_+column);
+        if(contains(viewButton(),x,y)) {
+            categoryView_=!categoryView_;
+            category_.reset();page_=0;draw();
+        } else if(category_ && contains(rect(26,61,100,85),x,y)) {
+            goBack();
+        } else if(showingCategories()) {
+            const auto capacity=categoryCapacity();
+            for(size_t n=0;n<capacity && page_*capacity+n<groups_.size();++n) {
+                auto bounds=categoryCell(n);bounds.bottom+=23;
+                if(contains(bounds,x,y)) {openCategory(Category(page_*capacity+n));break;}
+            }
+        } else if(x>=gridInset_ && x<width_-gridInset_ && y>=appGridTop()) {
+            size_t row=size_t((y-appGridTop())/appRowHeight()),column=size_t((x-gridInset_)*columns_/(width_-2*gridInset_));
+            const auto index=row*columns_+column,capacity=appCapacity();
+            if(index<capacity) launch(page_*capacity+index);
         }
         return 0;
     }

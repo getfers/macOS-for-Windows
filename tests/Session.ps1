@@ -33,6 +33,12 @@ public static class ShellSnapshot {
         keybd_event(key,0,1,UIntPtr.Zero);
         keybd_event(key,0,3,UIntPtr.Zero);
     }
+    public static void PressCtrlEscape() {
+        keybd_event(0x11,0,0,UIntPtr.Zero);
+        keybd_event(0x1b,0,0,UIntPtr.Zero);
+        keybd_event(0x1b,0,2,UIntPtr.Zero);
+        keybd_event(0x11,0,2,UIntPtr.Zero);
+    }
     [StructLayout(LayoutKind.Sequential)] struct AppBarData {
         public uint Size; public IntPtr Window; public uint Callback,Edge; public Rect Rect; public IntPtr State;
     }
@@ -42,8 +48,10 @@ public static class ShellSnapshot {
         return SHAppBarMessage(4,ref data).ToUInt64();
     }
     public static void RevealBars() {
-        var h=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"Shell_TrayWnd",null);
-        if(h!=IntPtr.Zero) ShowWindow(h,8);
+        foreach(string cls in new[]{"Shell_TrayWnd","Shell_SecondaryTrayWnd"}) {
+            IntPtr h=IntPtr.Zero;
+            while((h=FindWindowExW(IntPtr.Zero,h,cls,null))!=IntPtr.Zero) ShowWindow(h,8);
+        }
     }
     public static void ClickDockLauncher(int pid) {
         IntPtr h=IntPtr.Zero;
@@ -232,7 +240,7 @@ foreach ($mode in 'graceful','forced') {
             ([ShellSnapshot]::Widgets($ui.Id,'Строка меню') -eq 0) -and
             ([ShellSnapshot]::Widgets($ui.Id,'Виджет') -eq 0) -and
             ([ShellSnapshot]::Widgets($ui.Id,'Динамический остров') -eq 1) -and
-            !(@([ShellSnapshot]::Bars()) -match '^Shell_TrayWnd .* True$')
+            !(@([ShellSnapshot]::Bars()) -match ' True$')
         } 'Widgets or taskbar recovery did not become ready.'
         $session = @(Get-Process -Name 'macOS-for-Windows' | Where-Object SessionId -eq $ui.SessionId)
         if ($session.Count -ne 2) { throw 'Expected a UI and one recovery process.' }
@@ -240,16 +248,10 @@ foreach ($mode in 'graceful','forced') {
         Wait-Until { [ShellSnapshot]::Visible($island) } 'Compact Island did not appear at startup.'
         $full = @([ShellSnapshot]::Displays())
         $full
-        if (!($full -match 'bounds=([^ ]+) work=\1 .*primary=1$')) {throw 'Primary work area is not full.'}
-        $secondaryBefore = @($beforeDisplays -match 'primary=0$') + @($beforeBars -match '^Shell_SecondaryTrayWnd ')
-        $secondaryNow = @($full -match 'primary=0$') + @([ShellSnapshot]::Bars() -match '^Shell_SecondaryTrayWnd ')
-        if ($secondaryBefore.Count -ne $secondaryNow.Count -or
-            ($secondaryBefore.Count -and @(Compare-Object $secondaryBefore $secondaryNow).Count)) {
-            throw 'Secondary monitor work area or taskbar was changed.'
-        }
+        if (@($full -notmatch 'bounds=([^ ]+) work=\1 .*primary=').Count) {throw 'A display work area is not full.'}
         if ([ShellSnapshot]::TaskbarState() -ne $beforeState) { throw 'Global Explorer autohide changed.' }
         [ShellSnapshot]::RevealBars()
-        Wait-Until { !(@([ShellSnapshot]::Bars()) -match '^Shell_TrayWnd .* True$') } 'Explorer reveal was not suppressed.'
+        Wait-Until { !(@([ShellSnapshot]::Bars()) -match ' True$') } 'Explorer reveal was not suppressed.'
         $compact = [ShellSnapshot]::WindowWidth($island)
         if ($compact -lt 100) {throw 'Compact Island has an invalid width.'}
         [ShellSnapshot]::MoveOverIsland($island)
@@ -274,18 +276,15 @@ foreach ($mode in 'graceful','forced') {
         }
         Wait-Until { [ShellSnapshot]::GetForegroundWindow() -eq [ShellSnapshot]::Launcher() } 'Launcher did not gain keyboard focus.'
         if([ShellSnapshot]::MoveCursor($false)) {
-            Start-Sleep -Milliseconds 450
-            if(![ShellSnapshot]::ActiveDockOnPrimary($true)) {throw 'Dock moved while the launcher was open.'}
-            [ShellSnapshot]::CloseLauncher([ShellSnapshot]::Launcher())
+            $openLauncher = [ShellSnapshot]::Launcher()
             Wait-Until {
                 [ShellSnapshot]::ActiveDockOnPrimary($false) -and
-                (@([ShellSnapshot]::Displays()) -match 'bounds=([^ ]+) work=\1 .*primary=0$') -and
-                (@([ShellSnapshot]::Bars()) -match '^Shell_SecondaryTrayWnd .* False$') -and
-                (@([ShellSnapshot]::Bars()) -match '^Shell_TrayWnd .* True$')
-            } 'Dock, Island and shell work area did not transfer to the second display.'
-            if(@(Compare-Object @($beforeDisplays -match 'primary=1$') @([ShellSnapshot]::Displays() -match 'primary=1$')).Count) {
-                throw 'Primary work area was not restored after moving to the secondary display.'
-            }
+                [ShellSnapshot]::LauncherAboveDock($openLauncher) -and
+                [ShellSnapshot]::Launcher() -eq $openLauncher -and
+                [ShellSnapshot]::GetForegroundWindow() -eq $openLauncher -and
+                !(@([ShellSnapshot]::Bars()) -match ' True$')
+            } 'Dock, Island and focused launcher did not transfer with both Windows taskbars hidden.'
+            [ShellSnapshot]::CloseLauncher($openLauncher)
             [void][ShellSnapshot]::MoveCursor($true)
             Wait-Until { [ShellSnapshot]::ActiveDockOnPrimary($true) } 'Dock did not transfer back to the primary display.'
         } else {
@@ -302,6 +301,13 @@ foreach ($mode in 'graceful','forced') {
         }
         [ShellSnapshot]::PressWin(0x5c)
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Win did not dismiss the launcher.'
+        [ShellSnapshot]::PressCtrlEscape()
+        Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Ctrl+Escape did not open the custom launcher.'
+        if($startHost -and [ShellSnapshot]::NativeStartVisible($startHost.Id)) {
+            throw 'Ctrl+Escape opened the Windows Start menu.'
+        }
+        [ShellSnapshot]::CloseLauncher([ShellSnapshot]::Launcher())
+        Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Escape did not close the launcher after Ctrl+Escape.'
         Start-Sleep -Seconds 4
         $cpuBefore = @($session | ForEach-Object { $_.Refresh(); $_.TotalProcessorTime.TotalMilliseconds })
         $interval = [Diagnostics.Stopwatch]::StartNew()
