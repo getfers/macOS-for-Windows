@@ -7,7 +7,7 @@
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
 namespace {
-constexpr float pitch=50,pad=9,dockH=54,side=32,iconTop=10;
+constexpr float pitch=50,pad=9,dockH=54,side=38,iconTop=6;
 constexpr float compactW=182,compactH=32,openW=338,openH=128;
 
 auto color(float r,float g,float b,float a=1){return D2D1::ColorF(r,g,b,a);}
@@ -18,8 +18,8 @@ void activate(HWND window) {
     SetForegroundWindow(window);
 }
 }
-Overlay::Overlay(Renderer& gpu,Monitor m,OverlayKind kind,Actions actions)
-    : gpu_(gpu),actions_(std::move(actions)),monitor_(std::move(m)),kind_(kind) {
+Overlay::Overlay(Renderer& gpu,Glass& glass,Monitor m,OverlayKind kind,Actions actions)
+    : gpu_(gpu),glass_(glass),actions_(std::move(actions)),monitor_(std::move(m)),kind_(kind) {
     static const ATOM atom=[]{
         WNDCLASSW c{}; c.lpfnWndProc=proc; c.hInstance=GetModuleHandleW(nullptr);
         c.lpszClassName=L"macOS-for-Windows.Overlay"; c.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -36,9 +36,9 @@ Overlay::Overlay(Renderer& gpu,Monitor m,OverlayKind kind,Actions actions)
         check(gpu_.comp->CreateTargetForHwnd(hwnd_,TRUE,&target_));
         check(gpu_.comp->CreateVisual(&root_));
         check(target_->SetRoot(root_.Get()));
-        applyAcrylic(hwnd_);
+        excludeFromCapture(hwnd_);
         if(popup()) {
-            if(trayPanel()) overflow_.connect();
+            if(trayPanel()) overflow_.refresh();
             widthDip_=318;
             heightDip_=volume()?194.f:166.f;
             position();region();card();
@@ -89,6 +89,9 @@ void Overlay::region() {
     }
 }
 float Overlay::glassRadius() const {return isDock()?dockH/2:island()?compactH/2:20.f;}
+void Overlay::backdrop() {
+    if(IsWindowVisible(hwnd_)) glass_.render(pane_,hwnd_,root_.Get(),float(px(glassRadius(),monitor_.dpi)));
+}
 void Overlay::dock() {
     auto dpi=monitor_.dpi;
     int available=monitor_.bounds.right-monitor_.bounds.left-px(12,dpi);
@@ -97,9 +100,8 @@ void Overlay::dock() {
     first_=std::min(first_,apps_.size()-count);
     widthDip_=2*pad+pitch*float(1+count); heightDip_=dockH;widthDip_+=251;
     position(); region();
-    check(root_->RemoveAllVisuals()); tiles_.clear();content_={};
+    check(root_->RemoveAllVisuals()); pane_={};tiles_.clear();content_={};
     background_=gpu_.layer(px(widthDip_,dpi),px(heightDip_,dpi),dpi,[&]{
-        paintGlass(gpu_,widthDip_,heightDip_,glassRadius());
         for (size_t n=0;n<count;++n) if (!apps_[first_+n].windows.empty()) {
             float x=pad+pitch*(float(n)+1.5f);
             gpu_.rounded(rect(x-1.6f,45,x+1.6f,48.2f),2,color(.98f,.98f,1,.94f));
@@ -119,11 +121,11 @@ void Overlay::dock() {
         check(t.layer.visual->SetOffsetX(float(px(pad+pitch*(float(i)+.5f)-side/2,dpi))));
         check(t.layer.visual->SetOffsetY(float(px(iconTop,dpi))));
         check(gpu_.comp->CreateScaleTransform(&t.scale));
-        check(t.scale->SetCenterX(px(side,dpi)/2.f)); check(t.scale->SetCenterY(float(px(side,dpi))));
+        check(t.scale->SetCenterX(px(side,dpi)/2.f)); check(t.scale->SetCenterY(px(side,dpi)/2.f));
         check(t.layer.visual->SetTransform(t.scale.Get())); attach(t.layer);
         tiles_.push_back(std::move(t));
     }
-    clock();
+    clock();backdrop();
 }
 void Overlay::updateApps(const std::vector<Entry>& apps) {
     if (kind_!=OverlayKind::dock) return;
@@ -173,6 +175,7 @@ bool Overlay::islandFrame(double now) {
     widthDip_=std::lerp(compactW,openW,islandExpansion_);
     heightDip_=std::lerp(compactH,openH,islandExpansion_);
     position();
+    backdrop();
     islandContent();
     islandMoving_=t<1;
     return islandMoving_;
@@ -244,21 +247,22 @@ void Overlay::moveSlider(float x) {
     }
 }
 void Overlay::showTray() {
-    if(IsWindowVisible(hwnd_)) {
-        if(TrayOverflow::visible()) overflow_.toggle();
-        ShowWindow(hwnd_,SW_HIDE);return;
-    }
-    heightDip_=134;
-    position();region();
+    if(IsWindowVisible(hwnd_)) {ShowWindow(hwnd_,SW_HIDE);return;}
+    overflow_.refresh();trayPage_=0;
+    heightDip_=overflow_.rows().empty()?134.f:104.f+56.f*std::min<size_t>(2,(overflow_.rows().size()+4)/5);
+    position();region();card();
     ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
-    trayAvailable_=TrayOverflow::visible() || overflow_.toggle();
-    card();
+}
+std::optional<size_t> Overlay::trayIndex(float x,float y) const {
+    if(x<14 || x>=304 || y<46 || y>=heightDip_-44) return {};
+    auto cell=size_t((x-14)/58)+5*size_t((y-46)/56);
+    auto index=trayPage_*10+cell;
+    return cell<10 && index<overflow_.rows().size()?std::optional<size_t>(index):std::nullopt;
 }
 void Overlay::card() {
     if(content_.visual) check(root_->RemoveVisual(content_.visual.Get()));
     content_=gpu_.layer(px(widthDip_,monitor_.dpi),px(heightDip_,monitor_.dpi),monitor_.dpi,[&]{
         auto ink=color(.94f,.97f,1),accent=color(.46f,.83f,.95f);
-        paintGlass(gpu_,widthDip_,heightDip_,glassRadius());
         if(volume()) {
             auto slider=[&](float y,int percent) {
                 gpu_.rounded(rect(19,y-2,widthDip_-19,y+2),2,color(1,1,1,.21f));
@@ -286,8 +290,18 @@ void Overlay::card() {
             gpu_.text(L"Открыть центр Windows  ↗",rect(26,107,widthDip_-19,149),14,ink,true);
         } else if(trayPanel()) {
             gpu_.text(L"Фоновые приложения",rect(18,10,300,42),18,ink,true);
-            gpu_.text(trayAvailable_?L"Скрытые значки Windows":L"Настройки области уведомлений",
-                      rect(18,45,300,77),14,ink);
+            const auto& items=overflow_.rows();
+            if(items.empty()) gpu_.text(L"Нет доступных значков",rect(18,45,300,77),14,ink);
+            for(size_t i=0;i<10 && trayPage_*10+i<items.size();++i) {
+                const auto& item=items[trayPage_*10+i];
+                float x=14.f+58.f*(i%5),y=46.f+56.f*(i/5);
+                if(!item.executable.empty()) gpu_.shellIcon(item.executable.wstring(),rect(x+15,y+1,x+43,y+29));
+                auto name=item.name.size()>9?item.name.substr(0,8)+L"…":item.name;
+                gpu_.text(name,rect(x+1,y+29,x+57,y+51),10,ink,false,true);
+            }
+            if(items.size()>10)
+                gpu_.text(std::to_wstring(trayPage_+1)+L"/"+std::to_wstring((items.size()+9)/10),
+                          rect(251,10,304,42),11,ink,false,true);
             gpu_.rounded(rect(14,heightDip_-44,304,heightDip_-10),10,color(1,1,1,.09f));
             gpu_.text(L"Выход",rect(25,heightDip_-44,300,heightDip_-10),14,ink,true);
         }
@@ -413,7 +427,6 @@ void Overlay::islandContent() {
     if (content_.visual) check(root_->RemoveVisual(content_.visual.Get()));
     auto white=color(.97f,.97f,.99f),muted=color(.65f,.67f,.71f);
     content_=gpu_.layer(px(widthDip_,monitor_.dpi),px(heightDip_,monitor_.dpi),monitor_.dpi,[&]{
-        paintGlass(gpu_,widthDip_,heightDip_,glassRadius());
         if(islandExpansion_==0) {
             gpu_.text(L"♫",rect(17,0,38,compactH),14,white);
             gpu_.text(time_,rect(45,0,92,compactH),13,white,true);
@@ -462,7 +475,7 @@ void Overlay::islandContent() {
 void Overlay::hover(float x) {
     for (size_t i=0;i<tiles_.size();++i) {
         float dx=(x-pad-pitch*(float(i)+.5f))/85.f;
-        gpu_.animate(tiles_[i].scale.Get(),tiles_[i].spring,1.f+.40f*std::max(0.f,1.f-dx*dx));
+        gpu_.animate(tiles_[i].scale.Get(),tiles_[i].spring,1.f+.28f*std::max(0.f,1.f-dx*dx));
     }
     gpu_.commit();
 }
@@ -484,9 +497,10 @@ void Overlay::click(float x,float y) {
         }
     } else if(trayPanel()) {
         if(y>=heightDip_-44) PostMessageW(actions_.host,WM_COMMAND,exitApp,0);
-        else if(y>=45 && y<=77) {
-            if(!trayAvailable_ || !overflow_.toggle())
-                ShellExecuteW(nullptr,L"open",L"ms-settings:taskbar",nullptr,nullptr,SW_SHOW);
+        else if(auto item=trayIndex(x,y)) {
+            POINT point{px(x,monitor_.dpi),px(y,monitor_.dpi)};
+            ClientToScreen(hwnd_,&point);
+            if(overflow_.click(*item,false,point)) ShowWindow(hwnd_,SW_HIDE);
         }
     } else if(island()) {
         if(islandExpansion_==1 && y>=79 && y<=112) {
@@ -619,10 +633,20 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
             dragging_=false;ReleaseCapture();SetTimer(hwnd_,5,8000,nullptr);
         } else if(!volume()) click(x,y);
         return 0;
-    case WM_RBUTTONUP:{POINT pt{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ClientToScreen(hwnd_,&pt);menu(pt);return 0;}
+    case WM_RBUTTONUP:{
+        POINT pt{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ClientToScreen(hwnd_,&pt);
+        if(trayPanel()) {
+            if(auto item=trayIndex(x,y);item && overflow_.click(*item,true,pt)) ShowWindow(hwnd_,SW_HIDE);
+        } else menu(pt);
+        return 0;
+    }
     case WM_MOUSEWHEEL:
         if(isDock()) scroll(GET_WHEEL_DELTA_WPARAM(w)>0?-1:1);
-        else if(volume() && mixer_.size()>4) {
+        else if(trayPanel() && overflow_.rows().size()>10) {
+            if(GET_WHEEL_DELTA_WPARAM(w)>0) {if(trayPage_) --trayPage_;}
+            else trayPage_=std::min(trayPage_+1,(overflow_.rows().size()-1)/10);
+            card();
+        } else if(volume() && mixer_.size()>4) {
             if(GET_WHEEL_DELTA_WPARAM(w)>0) {if(mixerStart_) --mixerStart_;}
             else mixerStart_=std::min(mixerStart_+1,mixer_.size()-4);
             card();

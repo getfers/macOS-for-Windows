@@ -28,9 +28,10 @@ public static class ShellSnapshot {
     [DllImport("user32")] static extern bool PostMessageW(IntPtr hwnd,uint msg,UIntPtr wParam,IntPtr lParam);
     [DllImport("user32")] static extern bool ShowWindow(IntPtr hwnd,int cmd);
     [DllImport("user32")] static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
-    public static void PressWin() {
-        keybd_event(0x5b,0,1,UIntPtr.Zero);
-        keybd_event(0x5b,0,3,UIntPtr.Zero);
+    public static void PressWin(byte key) {
+        keybd_event(key,0,1,UIntPtr.Zero);
+        keybd_event(key,0,1,UIntPtr.Zero);
+        keybd_event(key,0,3,UIntPtr.Zero);
     }
     [StructLayout(LayoutKind.Sequential)] struct AppBarData {
         public uint Size; public IntPtr Window; public uint Callback,Edge; public Rect Rect; public IntPtr State;
@@ -58,6 +59,24 @@ public static class ShellSnapshot {
         foreach(var name in new[]{"TopLevelWindowForOverflowXamlIsland","NotifyIconOverflowWindow"})
             if(IsWindowVisible(FindWindowExW(IntPtr.Zero,IntPtr.Zero,name,null))) return true;
         return false;
+    }
+    public static bool AppTrayVisible() {
+        return IsWindowVisible(FindWindowExW(IntPtr.Zero,IntPtr.Zero,
+            "macOS-for-Windows.Overlay","Фоновые приложения"));
+    }
+    public delegate bool WindowVisitor(IntPtr hwnd,IntPtr data);
+    [DllImport("user32")] static extern bool EnumWindows(WindowVisitor visitor,IntPtr data);
+    [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attribute,out int state,int bytes);
+    public static bool NativeStartVisible(int pid) {
+        bool visible=false;
+        if(pid==0) return false;
+        EnumWindows(delegate(IntPtr hwnd,IntPtr data) {
+            int process,cloaked;GetWindowThreadProcessId(hwnd,out process);
+            if(process!=pid || !IsWindowVisible(hwnd)) return true;
+            if(DwmGetWindowAttribute(hwnd,14,out cloaked,4)==0 && cloaked!=0) return true;
+            visible=true;return false;
+        },IntPtr.Zero);
+        return visible;
     }
     public static void ToggleTray() {
         var h=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"macOS-for-Windows.Session.1",null);
@@ -137,7 +156,7 @@ public static class ShellSnapshot {
             Rect launcher, dock;
             uint affinity;
             if(!GetWindowRect(hwnd,out launcher) || GetWindowRgn(hwnd,region)!=0 ||
-               !GetWindowDisplayAffinity(hwnd,out affinity) || affinity!=0) return false;
+               !GetWindowDisplayAffinity(hwnd,out affinity) || affinity!=0x11) return false;
             var monitor=MonitorFromWindow(hwnd,2);
             IntPtr h=IntPtr.Zero;
             while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
@@ -206,9 +225,10 @@ foreach ($mode in 'graceful','forced') {
         Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Second click did not collapse the Island.'
         if($TestTrayOverflow) {
             [ShellSnapshot]::ToggleTray()
-            Wait-Until { [ShellSnapshot]::OverflowVisible() } 'Native tray overflow did not open.'
+            Wait-Until { [ShellSnapshot]::AppTrayVisible() } 'Glass tray did not open.'
+            if([ShellSnapshot]::OverflowVisible()) {throw 'Native tray overflow opened over the glass tray.'}
             [ShellSnapshot]::ToggleTray()
-            Wait-Until { ![ShellSnapshot]::OverflowVisible() } 'Native tray overflow did not close.'
+            Wait-Until { ![ShellSnapshot]::AppTrayVisible() } 'Glass tray did not close.'
         }
         [ShellSnapshot]::ClickDockLauncher($ui.Id)
         Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Dock did not open the launcher.'
@@ -217,9 +237,15 @@ foreach ($mode in 'graceful','forced') {
         }
         [ShellSnapshot]::CloseLauncher([ShellSnapshot]::Launcher())
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Escape did not dismiss the launcher.'
-        [ShellSnapshot]::PressWin()
+        [ShellSnapshot]::PressWin(0x5b)
         Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Win did not open the launcher.'
-        [ShellSnapshot]::PressWin()
+        Start-Sleep -Milliseconds 250
+        $startHost = Get-Process -Name StartMenuExperienceHost -ErrorAction SilentlyContinue |
+            Where-Object SessionId -eq $ui.SessionId | Select-Object -First 1
+        if($startHost -and [ShellSnapshot]::NativeStartVisible($startHost.Id)) {
+            throw 'The Windows Start menu opened with the custom launcher.'
+        }
+        [ShellSnapshot]::PressWin(0x5c)
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Win did not dismiss the launcher.'
         Start-Sleep -Seconds 4
         $cpuBefore = @($session | ForEach-Object { $_.Refresh(); $_.TotalProcessorTime.TotalMilliseconds })

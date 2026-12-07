@@ -15,6 +15,8 @@ enum MenuAction : UINT { openConfig = 100, reloadConfig, exitApp, openLauncher, 
 enum class OverlayKind { dock, island, volume, notifications, tray };
 class Overlay {
     Renderer& gpu_;
+    Glass& glass_;
+    GlassPanel pane_;
     Actions actions_;
     Monitor monitor_;
     OverlayKind kind_;
@@ -44,7 +46,8 @@ class Overlay {
     HWND foreground_{};
     bool dragging_{};
     TrayOverflow overflow_;
-    bool trayAvailable_{};
+    size_t trayPage_{};
+    std::optional<size_t> trayIndex(float x,float y) const;
     struct MixerRow { std::wstring name; ComPtr<ISimpleAudioVolume> control; int percent; };
     std::vector<MixerRow> mixer_;
     std::wstring output_;
@@ -74,9 +77,10 @@ class Overlay {
     void scroll(int delta);
     void attach(Layer&);
 public:
-    Overlay(Renderer&,Monitor,OverlayKind,Actions);
+    Overlay(Renderer&,Glass&,Monitor,OverlayKind,Actions);
     ~Overlay();
     float glassRadius() const;
+    void backdrop();
     void updateApps(const std::vector<Entry>&);
     void updateMedia(const NowPlaying&);
     void clock();

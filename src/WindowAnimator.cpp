@@ -1,5 +1,6 @@
 #include "WindowAnimator.h"
 #include "FrameClock.h"
+#include "Glass.h"
 
 WindowAnimator::Transition::~Transition() {
     if(thumbnail) DwmUnregisterThumbnail(thumbnail);
@@ -119,6 +120,7 @@ bool WindowAnimator::ensureOverlay(RECT bounds) {
         bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
         nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     if(!animation_) return false;
+    excludeFromCapture(animation_);
     check(gpu_.comp->CreateTargetForHwnd(animation_,TRUE,&screenTarget_));
     screen_=gpu_.surface(bounds.right-bounds.left,bounds.bottom-bounds.top);
     check(screenTarget_->SetRoot(screen_.visual.Get()));

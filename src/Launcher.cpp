@@ -12,7 +12,7 @@ std::wstring fold(std::wstring text) {
     return text;
 }
 }
-Launcher::Launcher(Renderer& renderer,HWND host) : host_(host),renderer_(renderer) {}
+Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host) : host_(host),renderer_(renderer),glass_(glass) {}
 Launcher::~Launcher() { if (window_) DestroyWindow(window_); }
 void Launcher::enumerate() {
     items_.clear();
@@ -76,7 +76,7 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
         require(type!=0);
         require(CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,MAKEINTATOM(type),
             L"Пуск",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),this)!=nullptr);
-        applyAcrylic(window_);
+        excludeFromCapture(window_);
         check(renderer_.comp->CreateTargetForHwnd(window_,TRUE,&target_));
         check(renderer_.comp->CreateVisual(&root_));
         check(target_->SetRoot(root_.Get()));
@@ -95,6 +95,7 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
     rows_=std::clamp(int((height_-gridTop_-28)/rowHeight_),1,4);
     int w=px(width_,layoutDpi_),h=px(height_,layoutDpi_);
     require(SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,bottom-h,w,h,SWP_NOACTIVATE));
+    glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
     draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
     ShowWindow(window_,SW_SHOW);
     SetForegroundWindow(window_);SetFocus(window_);
@@ -109,25 +110,27 @@ void Launcher::draw() {
     if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
     panel_=renderer_.layer(px(width_,layoutDpi_),px(height_,layoutDpi_),layoutDpi_,[&]{
         auto ink=D2D1::ColorF(.94f,.97f,1);
-        paintGlass(renderer_,width_,height_,float(px(28,monitor_.dpi))*96/layoutDpi_);
         renderer_.rounded(rect(42,29,width_-42,56),13.5f,D2D1::ColorF(1,1,1,.12f));
         renderer_.text(L"\uE721",rect(59,29,81,56),15,ink,false,false,true);
         renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(94,29,width_-56,56),14,ink);
         const float cell=(width_-2*gridInset_)/columns_;
+        const float iconHalf=21.f*monitor_.dpi/layoutDpi_;
+        const float captionSize=12.f*monitor_.dpi/layoutDpi_;
         for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
             const auto& app=items_[visible_[page_*capacity+n]];
             float left=gridInset_+float(n%columns_)*cell,top=gridTop_+float(n/columns_)*rowHeight_;
             float middle=left+cell/2;
-            renderer_.shellIcon(app.path,rect(middle-24,top+3,middle+24,top+51));
+            const float iconTop=top+24-iconHalf;
+            renderer_.shellIcon(app.path,rect(middle-iconHalf,iconTop,middle+iconHalf,iconTop+2*iconHalf));
             auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
             if(cutoff!=std::wstring::npos) {
-                renderer_.text(app.name.substr(0,cutoff),rect(left+4,top+51,left+cell-4,top+65),12,ink,false,true);
+                renderer_.text(app.name.substr(0,cutoff),rect(left+4,top+46,left+cell-4,top+60),captionSize,ink,false,true);
                 auto line=app.name.substr(cutoff+1);
                 if(line.size()>18) line=line.substr(0,17)+L"…";
-                renderer_.text(line,rect(left+4,top+65,left+cell-4,top+79),12,ink,false,true);
+                renderer_.text(line,rect(left+4,top+60,left+cell-4,top+74),captionSize,ink,false,true);
             } else {
                 auto label=app.name.size()>18?app.name.substr(0,17)+L"…":app.name;
-                renderer_.text(label,rect(left+4,top+51,left+cell-4,top+70),12,ink,false,true);
+                renderer_.text(label,rect(left+4,top+46,left+cell-4,top+66),captionSize,ink,false,true);
             }
         }
         if(visible_.empty()) renderer_.text(L"Приложения не найдены",rect(25,92,width_-25,141),16,ink);
@@ -150,11 +153,14 @@ bool Launcher::frame(double now) {
     double t=(now-started_)/.16;
     opacity_=std::lerp(from_,to_,float(springProgress(t)));
     check(effect_->SetOpacity(opacity_));
-    check(root_->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
+    check(panel_.visual->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
     renderer_.commit();
     moving_=t<1;
     if(!moving_ && closing_) hide();
     return moving_;
+}
+void Launcher::backdrop() {
+    if(visible()) glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
 }
 void Launcher::hide() {
     if (!window_) return;

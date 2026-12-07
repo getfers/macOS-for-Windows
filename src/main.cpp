@@ -13,41 +13,29 @@ std::atomic<HANDLE> restoreEvent{};
 std::atomic<HWND> mainWindow{};
 constexpr ULONG_PTR replayMarker=0x4c41554e;
 constexpr UINT weatherReady=WM_APP+20;
-// A bare Win key opens the launcher. Forward the deferred Win down before
-// a shortcut key so Explorer still handles combinations such as Win+E.
+constexpr UINT winReleased=WM_APP+21;
+// Consume both edges and autorepeat. Overlapping Win keys share one gesture.
 LRESULT CALLBACK startKey(int code,WPARAM event,LPARAM data) {
-    static DWORD pending{};
-    static bool forwarded{};
+    static unsigned held{};
     if(code!=HC_ACTION) return CallNextHookEx(nullptr,code,event,data);
     const auto& key=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
     if((key.flags & LLKHF_INJECTED) && key.dwExtraInfo==replayMarker)
         return CallNextHookEx(nullptr,code,event,data);
-    bool down=(key.flags & LLKHF_UP)==0;
-    if(key.vkCode==VK_LWIN || key.vkCode==VK_RWIN) {
-        if(down && !pending && !forwarded) {pending=key.vkCode;return 1;}
-        if(down && pending==key.vkCode) return 1;
-        if(!down && pending==key.vkCode) {
-            pending=0;
+    const unsigned bit=key.vkCode==VK_LWIN?1u:key.vkCode==VK_RWIN?2u:0u;
+    if(!bit) return CallNextHookEx(nullptr,code,event,data);
+    if(event==WM_KEYDOWN || event==WM_SYSKEYDOWN) {
+        const bool first=held==0;
+        held|=bit;
+        if(first) {
             if(auto h=mainWindow.load()) PostMessageW(h,WM_COMMAND,openLauncher,0);
-            return 1;
         }
-        if(!down) forwarded=false;
+    } else {
+        const unsigned previous=held;
+        held&=~bit;
+        if(previous && !held)
+            if(auto h=mainWindow.load()) PostMessageW(h,winReleased,0,0);
     }
-    if(pending && down) {
-        INPUT replay[2]{};
-        for(auto& input:replay) {
-            input.type=INPUT_KEYBOARD;
-            input.ki.dwExtraInfo=replayMarker;
-        }
-        replay[0].ki.wVk=static_cast<WORD>(pending);
-        replay[0].ki.dwFlags=KEYEVENTF_EXTENDEDKEY;
-        replay[1].ki.wVk=static_cast<WORD>(key.vkCode);
-        if(key.flags & LLKHF_EXTENDED) replay[1].ki.dwFlags=KEYEVENTF_EXTENDEDKEY;
-        pending=0;
-        forwarded=SendInput(ARRAYSIZE(replay),replay,sizeof(INPUT))!=0;
-        if(forwarded) return 1;
-    }
-    return CallNextHookEx(nullptr,code,event,data);
+    return 1;
 }
 void restore() noexcept {if (auto h=restoreEvent.load()) SetEvent(h);}
 BOOL WINAPI console(DWORD type) {
@@ -80,6 +68,7 @@ class App {
     Config config_;
     std::vector<Monitor> layout_;
     std::unique_ptr<Renderer> gpu_;
+    std::unique_ptr<Glass> glass_;
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<Overlay>> overlays_;
     std::unique_ptr<Launcher> launcher_;
@@ -153,17 +142,18 @@ class App {
         if(launcher_) launcher_->hide();
         animator_=std::make_unique<WindowAnimator>(h_,*gpu_);
         overlays_.clear();layout_=std::move(screens);
+        if(!layout_.empty()) glass_->connect(layout_.front().handle);
         Actions actions{h_,[this](auto& p,bool a){pin(p,a);},
             [this](MediaCommand c){media_->command(c);},
             [this](int value){media_->setVolume(value);}};
         for (auto& m : layout_) {
-            auto dock=std::make_unique<Overlay>(*gpu_,m,OverlayKind::dock,actions);
+            auto dock=std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::dock,actions);
             dock->updateApps(entries_);overlays_.push_back(std::move(dock));
-            auto island=std::make_unique<Overlay>(*gpu_,m,OverlayKind::island,actions);
+            auto island=std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::island,actions);
             island->updateMedia(media_->snapshot());overlays_.push_back(std::move(island));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::volume,actions));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::notifications,actions));
-            overlays_.push_back(std::make_unique<Overlay>(*gpu_,m,OverlayKind::tray,actions));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::volume,actions));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::notifications,actions));
+            overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::tray,actions));
         }
         auto fg=GetForegroundWindow();
         for (auto& o : overlays_) o->visibility(fg);
@@ -243,6 +233,7 @@ class App {
     LRESULT message(UINT msg,WPARAM w,LPARAM l) {
         if (msg==taskbarCreated_) {tray();guard_.refresh();return 0;}
         switch(msg) {
+        case winReleased:keybd_event(0xff,0,KEYEVENTF_KEYUP,replayMarker);return 0;
         case weatherReady:
             weatherBusy_=false;
             if(w!=weatherRequest_) {refreshWeather();return 0;}
@@ -326,6 +317,13 @@ class App {
         case WM_TIMER:
             if(w==1) clock();
             if(w==7) refreshWeather();
+            if(w==8 && glass_ && ((launcher_ && launcher_->visible()) ||
+                std::any_of(overlays_.begin(),overlays_.end(),[](const auto& o){return IsWindowVisible(o->window());}))) {
+                glass_->poll();
+                for(auto& o:overlays_) o->backdrop();
+                if(launcher_) launcher_->backdrop();
+                gpu_->commit();
+            }
             return 0;
         case WM_TIMECHANGE:case WM_POWERBROADCAST:if (media_) clock();return TRUE;
         case WM_QUERYENDSESSION:return TRUE;
@@ -338,8 +336,9 @@ class App {
         case msgFailure:{
             if (recovering_ || menu_) {restore();PostQuitMessage(2);return 0;}
             recovering_=true;
-            animator_.reset();launcher_.reset();overlays_.clear();gpu_.reset();gpu_=std::make_unique<Renderer>();
-            launcher_=std::make_unique<Launcher>(*gpu_,h_);screens(true);
+            animator_.reset();launcher_.reset();overlays_.clear();glass_.reset();gpu_.reset();gpu_=std::make_unique<Renderer>();
+            glass_=std::make_unique<Glass>(*gpu_);
+            launcher_=std::make_unique<Launcher>(*gpu_,*glass_,h_);screens(true);
             recovering_=false; return 0;
         }
         }
@@ -369,11 +368,13 @@ public:
         if (!hotkey_) throw std::runtime_error("Ctrl+Shift+Q is already registered. Close the other hotkey owner and retry.");
         mainWindow=h_;
         gpu_=std::make_unique<Renderer>();
-        launcher_=std::make_unique<Launcher>(*gpu_,h_);
+        glass_=std::make_unique<Glass>(*gpu_);
+        launcher_=std::make_unique<Launcher>(*gpu_,*glass_,h_);
         media_=std::make_unique<Media>(h_);
         frames_=std::make_unique<FrameClock>(h_);
         tracker_.start(h_);
         windows();screens(true);tray();clock();
+        SetTimer(h_,8,32,nullptr);
         SetTimer(h_,7,15*60*1000,nullptr);
         refreshWeather();
         power_=RegisterPowerSettingNotification(h_,&GUID_BATTERY_PERCENTAGE_REMAINING,DEVICE_NOTIFY_WINDOW_HANDLE);

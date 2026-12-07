@@ -2,11 +2,18 @@
 #include "Base.h"
 #include <uiautomationclient.h>
 
+struct TrayItem {
+    std::wstring name;
+    fs::path executable;
+    ComPtr<IUIAutomationElement> element;
+};
+
 class TrayOverflow {
-    ComPtr<IUIAutomationInvokePattern> button_;
-    HWND taskbar_{};
+    ComPtr<IUIAutomation> automation_;
+    std::vector<TrayItem> rows_;
+    HWND shell_{};
 public:
-    void connect();
-    bool toggle();
-    static bool visible();
+    void refresh();
+    const auto& rows() const {return rows_;}
+    bool click(size_t index,bool context,POINT);
 };

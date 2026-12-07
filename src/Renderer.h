@@ -31,6 +31,7 @@ public:
     ComPtr<ID2D1DeviceContext> dc;
     ComPtr<ID2D1SolidColorBrush> brush;
     Renderer();
+    ID3D11Device* gpu() const {return gpu_.Get();}
     Layer surface(int width,int height);
     void paint(Layer&,int width,int height,UINT dpi,const std::function<void()>& paint);
     Layer layer(int width,int height,UINT dpi,const std::function<void()>& paint);
