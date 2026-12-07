@@ -235,7 +235,7 @@ void Overlay::visibility(HWND fg) {
         if(hide && visible) {
             ShowWindow(hwnd_,SW_HIDE);
             islandMoving_=false;KillTimer(hwnd_,6);KillTimer(hwnd_,7);
-            islandOpen_=islandPinned_=inside_=cover_=coverTransition_=coverHovered_=false;
+            islandOpen_=islandPinned_=inside_=cover_=coverTransition_=hoverPending_=false;
             widthDip_=compactW;heightDip_=compactH;
             position();islandContent();
         } else if(!hide && !visible) ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
@@ -250,6 +250,7 @@ bool Overlay::coverButton(float x,float y) const {
 }
 void Overlay::expandIsland(bool open,bool cover) {
     if(islandOpen_==open && cover_==cover) return;
+    KillTimer(hwnd_,7);hoverPending_=false;
     coverTransition_=cover || cover_ || (coverTransition_ && islandMoving_);
     islandOpen_=open;cover_=cover;islandFromW_=widthDip_;islandFromH_=heightDip_;
     islandEpoch_=frameTime();islandMoving_=true;
@@ -778,7 +779,7 @@ void Overlay::click(float x,float y) {
         }
     } else if(island()) {
         if(coverButton(x,y)) {
-            KillTimer(hwnd_,7);KillTimer(hwnd_,6);
+            KillTimer(hwnd_,6);
             islandPinned_=!cover_;
             expandIsland(!cover_,!cover_);
         } else if(cover_) return;
@@ -786,7 +787,7 @@ void Overlay::click(float x,float y) {
             if(int button=islandButton(x,y);button>=0 && media_.session) actions_.media(playbackCommands[button]);
         } else {
             islandPinned_=!islandPinned_;
-            KillTimer(hwnd_,6);KillTimer(hwnd_,7);
+            KillTimer(hwnd_,6);
             expandIsland(islandPinned_);
         }
     } else if(y>=heightDip_-dockH && dockControl(x)>=6) {
@@ -865,8 +866,7 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
     case WM_MOUSEMOVE: {
         if(islandControls_.dragging) {updateIslandVolume(x);return 0;}
         if(dragging_) {moveSlider(x);return 0;}
-        const bool entered=!inside_;
-        if(entered) {
+        if(!inside_) {
             TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd_,0};
             TrackMouseEvent(&track);inside_=true;
             if(island()) {KillTimer(hwnd_,6);islandContent();}
@@ -878,9 +878,9 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
             hover(x,y);
         } else if(island()) {
             const bool overCover=coverButton(x,y);
-            if(overCover) KillTimer(hwnd_,7);
-            else if((entered || coverHovered_) && !islandOpen_ && !islandMoving_) SetTimer(hwnd_,7,180,nullptr);
-            coverHovered_=overCover;
+            if(overCover && hoverPending_) {KillTimer(hwnd_,7);hoverPending_=false;}
+            if(!overCover && !hoverPending_ && !islandOpen_)
+                hoverPending_=SetTimer(hwnd_,7,180,nullptr)!=0;
             if(controlsVisible()) {
                 const auto button=islandButton(x,y);
                 if(islandControls_.hover!=button) {islandControls_.hover=button;animateIslandControls();}
@@ -895,7 +895,7 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
             hover(-10000,-10000);
         }
         if(island()) {
-            KillTimer(hwnd_,7);coverHovered_=false;
+            KillTimer(hwnd_,7);hoverPending_=false;
             if(!cover_) islandContent();
             islandControls_.hover=-1;
             animateIslandControls();
@@ -906,8 +906,8 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
         if(w==3 && isDock()) {KillTimer(hwnd_,3);dockStatus();}
         if(w==5 && volume()) {KillTimer(hwnd_,5);ShowWindow(hwnd_,SW_HIDE);mixer_.clear();}
         if(w==7 && island()) {
-            KillTimer(hwnd_,7);
-            if(inside_ && !islandMoving_) expandIsland(true);
+            KillTimer(hwnd_,7);hoverPending_=false;
+            if(inside_ && !islandOpen_) expandIsland(true);
         }
         if(w==6 && island()) {
             KillTimer(hwnd_,6);

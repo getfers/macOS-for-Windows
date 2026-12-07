@@ -21,7 +21,7 @@ class Overlay {
     Monitor monitor_;
     OverlayKind kind_;
     bool inside_{}, islandOpen_{}, islandPinned_{};
-    bool cover_{}, coverTransition_{}, coverHovered_{};
+    bool cover_{}, coverTransition_{}, hoverPending_{};
     float islandFromW_{}, islandFromH_{};
     double islandEpoch_{};
     bool islandMoving_{};
