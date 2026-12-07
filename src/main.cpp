@@ -491,7 +491,8 @@ int selfTest() {
     if (merged.top!=25 || merged.bottom!=1032) return 1;
     Spring s; s.start=1;s.goal=1.42f;
     if (!EqualRect(&actual,&expected) || px(38,144)!=57 || std::abs(s.at(0).first-1)>.0001 ||
-        std::abs(s.at(1).first-s.goal)>.0001 || launchPath(L"relative.exe")) return 1;
+        std::abs(s.at(1).first-s.goal)>.0001 || launchPath(L"relative.exe") ||
+        !launchPath(L"shell:AppsFolder\\Package!App") || launchPath(L"shell:AppsFolder\\..\\App")) return 1;
     auto list=monitors();
     return list.empty() || std::count_if(list.begin(),list.end(),[](auto& m){return m.primary;})!=1 ? 2:0;
 }

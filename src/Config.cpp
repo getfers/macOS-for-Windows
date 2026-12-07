@@ -3,7 +3,15 @@
 #include <fstream>
 using Json = nlohmann::json;
 
+std::wstring_view pinnedAppId(const fs::path& path) {
+    std::wstring_view value=path.native();
+    if(!value.starts_with(appsFolder)) return {};
+    value.remove_prefix(appsFolder.size());
+    if(value.empty() || value.find_first_of(L"\\/:\r\n")!=std::wstring_view::npos) return {};
+    return value;
+}
 std::optional<fs::path> launchPath(fs::path p) {
+    if(!pinnedAppId(p).empty()) return p;
     if (samePath(p.extension(), L".lnk")) {
         ComPtr<IShellLinkW> link;
         ComPtr<IPersistFile> persist;
@@ -53,7 +61,7 @@ Config Config::load() {
     }
     for (const auto& pin : data.value("pinned", std::vector<std::string>{})) {
         fs::path file = std::u8string(pin.begin(), pin.end());
-        if (file.is_absolute() && samePath(file.extension(), L".exe") &&
+        if ((!pinnedAppId(file).empty() || (file.is_absolute() && samePath(file.extension(), L".exe"))) &&
             std::none_of(v.pins.begin(), v.pins.end(), [&](const auto& q){ return samePath(q,file); }))
             v.pins.push_back(file);
     }

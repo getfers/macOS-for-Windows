@@ -216,6 +216,8 @@ public static class ShellSnapshot {
             int point=((int)(13*dpi/96)<<16)|(box.R-box.L-(int)(18*dpi/96));
             SetCursorPos(box.L+(point&0xffff),box.T+(point>>16));
             System.Threading.Thread.Sleep(120);
+            if(Math.Abs((box.B-box.T)*96-32*dpi)<=96)
+                PostMessageW(hwnd,0x0200,UIntPtr.Zero,new IntPtr(point));
             PostMessageW(hwnd,0x0202,UIntPtr.Zero,new IntPtr(point));
         } finally { SetThreadDpiAwarenessContext(old); }
     }
@@ -224,14 +226,17 @@ public static class ShellSnapshot {
         return GetWindowRect(hwnd,out box) && box.R-box.L==box.B-box.T &&
                Math.Abs((box.R-box.L)*96-280*GetDpiForWindow(hwnd))<=96;
     }
-    public static bool CompactIsland(IntPtr hwnd) {
+    public static bool CollapsedIsland(IntPtr hwnd) {
         Rect box;
         var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
             return GetWindowRect(hwnd,out box) && GetMonitorInfoW(MonitorFromWindow(hwnd,0),ref info) &&
-                   Math.Abs((box.B-box.T)*96-26*GetDpiForWindow(hwnd))<=96 &&
-                   box.T==info.Bounds.T+1 && box.L+box.R>info.Bounds.L+info.Bounds.R;
+                   (Math.Abs((box.B-box.T)*96-26*GetDpiForWindow(hwnd))<=96 &&
+                    box.T==info.Bounds.T+1 && box.L+box.R>info.Bounds.L+info.Bounds.R ||
+                    Math.Abs((box.B-box.T)*96-32*GetDpiForWindow(hwnd))<=96 &&
+                    Math.Abs((box.T-info.Bounds.T)*96-6*GetDpiForWindow(hwnd))<=96 &&
+                    Math.Abs((box.L+box.R)-(info.Bounds.L+info.Bounds.R))<=2);
         } finally { SetThreadDpiAwarenessContext(old); }
     }
     public static void ClickLauncherBackground(IntPtr hwnd) {
@@ -243,9 +248,13 @@ public static class ShellSnapshot {
         try {
             Rect box;GetWindowRect(h,out box);
             uint dpi=GetDpiForWindow(h);
-            int point=((int)(13*dpi/96)<<16)|(box.R-box.L-(int)(45*dpi/96));
-            SetCursorPos(box.L+(point&0xffff),box.T+(point>>16));
-            System.Threading.Thread.Sleep(120);
+            bool compact=Math.Abs((box.B-box.T)*96-26*dpi)<=96;
+            int x=compact?box.R-box.L-(int)(45*dpi/96):(int)(50*dpi/96);
+            int point=((int)(13*dpi/96)<<16)|x;
+            if(compact) {
+                SetCursorPos(box.L+x,box.T+(point>>16));
+                System.Threading.Thread.Sleep(120);
+            }
             PostMessageW(h,0x0202,UIntPtr.Zero,new IntPtr(point));
         } finally { SetThreadDpiAwarenessContext(old); }
     }
@@ -299,8 +308,8 @@ foreach ($mode in 'graceful','forced') {
         [ShellSnapshot]::RevealBars()
         Wait-Until { !(@([ShellSnapshot]::Bars()) -match ' True$') } 'Explorer reveal was not suppressed.'
         $compact = [ShellSnapshot]::WindowWidth($island)
-        if ($compact -lt 100 -or ![ShellSnapshot]::CompactIsland($island)) {
-            throw 'Compact Island is not at the top edge with the expected dimensions and alignment.'
+        if ($compact -lt 100 -or ![ShellSnapshot]::CollapsedIsland($island)) {
+            throw 'Collapsed Island does not use either supported top-edge layout.'
         }
         [ShellSnapshot]::OpenPlayer($island)
         Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'The music controls button did not open the Island.'

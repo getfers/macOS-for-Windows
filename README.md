@@ -18,18 +18,18 @@ For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup crea
 | Move the pointer to the bottom edge | Reveal the Dock when the foreground window covers it |
 | Choose **Автоскрытие Dock** in its context menu | Toggle automatic hiding |
 | Click an icon | Activate its first window, or launch a pinned executable |
-| Right-click an icon | Select a window, pin or unpin the application |
+| Right-click an icon | Open or activate the app, pin or unpin it, end its task, or close its windows |
 | Drop an EXE or an application shortcut onto a Dock | Pin its executable on the Dock |
 | Press either Win key or click the Dock grid | Open the fullscreen launcher on the active monitor |
 | Click the search field and type | Search installed desktop and packaged apps across all categories |
 | Press Enter or click a result | Launch that app |
 | Click the input indicator or speaker in the Dock | Cycle the focused window's input layout or open the volume mixer |
 | Click the bell or date in the Dock | Open the notification panel and launch Windows Notification Center |
-| Hover over the compact Island | Reveal the music controls and cover buttons |
+| Hover over the Island | Open music controls in normal mode. Over a maximized app, reveal the controls and cover buttons |
 | Click a button on the Island | Open the player or the square cover. Click the square cover button again to collapse it |
 | Click the caret in the Dock | Open background application icons and the Exit command |
 
-The Dock groups windows by Windows app identity or executable path. It widens, scales the icons and wraps them into extra rows as needed. Dots identify groups with open windows. A maximized window or a foreground window crossing the lower edge of the monitor hides the Dock when auto-hide is enabled. The last four physical pixels of the active monitor reveal it. A fullscreen foreground app still suppresses the Island and popup panels. Hover over the Island to reveal the cover button. It toggles a square with the selected Windows media session's thumbnail, source icon and animated playback indicator. Thumbnail availability depends on the player.
+The Dock groups windows by Windows app identity or executable path. It widens, scales the icons and wraps them into extra rows as needed. Dots identify groups with open windows. A maximized window or a foreground window crossing the lower edge of the monitor hides the Dock when auto-hide is enabled. The last four physical pixels of the active monitor reveal it. A maximized foreground app moves the collapsed Island to the top edge and enables click-through outside its controls. The Island returns to its centered position for ordinary windows and the launcher. Fullscreen foreground apps still suppress popup panels. Hover over the Island to reveal the cover button. It toggles a square with the selected Windows media session's thumbnail, source icon and animated playback indicator. Thumbnail availability depends on the player.
 
 The launcher fills the active monitor with a glass backdrop. The search field sits at the top center and the category cards and app grid span most of the display, with up to seven columns. Click outside a card, app or control to close the launcher. A startup worker caches AppsFolder entries, Start Menu shortcuts and their original Shell icons. The render thread creates Direct2D bitmaps in batches on its own device context. Each launch uses the registered Shell item or its shortcut independently of its icon. The mixer shows master and app levels in draggable glass capsules. Click the output row for Windows sound settings or scroll to reach more sessions. Interface labels are displayed in Russian. Windows and installed apps supply app names, audio device names and track metadata in their own languages.
 
@@ -45,7 +45,7 @@ The first launch creates `%APPDATA%\macOS-for-Windows\config.json`. Use **Отк
 }
 ```
 
-A dropped shortcut contributes its executable path. Shortcut arguments and working directories are outside the pin format. With `"weather": null` (the default), a background WinHTTP request to ipwho.is uses your public IP to estimate a location. To bypass IP lookup, set latitude and longitude for your chosen city. For example, use {"latitude": 52.52, "longitude": 13.41} for Berlin. Open-Meteo receives coordinates rounded to two decimal places. If the network is unavailable, the Dock retains the last reading from this session and retries at the next update. It requests temperature and WMO conditions every 15 minutes while running. Data by [Open-Meteo](https://open-meteo.com/en/docs).
+A dropped shortcut contributes its executable path. The app context menu can also pin registered AppsFolder entries. Closing an app posts a close request to its tracked windows. Ending a task terminates their owning processes when Windows permits it and skips the session shell and hosts shared by other app groups. Shortcut arguments and working directories are outside the pin format. With `"weather": null` (the default), a background WinHTTP request to ipwho.is uses your public IP to estimate a location. To bypass IP lookup, set latitude and longitude for your chosen city. For example, use {"latitude": 52.52, "longitude": 13.41} for Berlin. Open-Meteo receives coordinates rounded to two decimal places. If the network is unavailable, the Dock retains the last reading from this session and retries at the next update. It requests temperature and WMO conditions every 15 minutes while running. Data by [Open-Meteo](https://open-meteo.com/en/docs).
 
 ## Rendering and idle work
 

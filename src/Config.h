@@ -9,4 +9,6 @@ struct Config {
     static Config load();
     void save() const;
 };
+inline constexpr std::wstring_view appsFolder=L"shell:AppsFolder\\";
+std::wstring_view pinnedAppId(const fs::path& path);
 std::optional<fs::path> launchPath(fs::path file);

@@ -21,7 +21,7 @@ class Overlay {
     Monitor monitor_;
     OverlayKind kind_;
     bool inside_{}, islandOpen_{}, islandPinned_{};
-    bool cover_{}, coverTransition_{}, islandPassThrough_{};
+    bool cover_{}, coverTransition_{}, islandPassThrough_{}, compactMode_{}, hoverPending_{};
     float islandFromW_{}, islandFromH_{};
     double islandEpoch_{};
     bool islandMoving_{};
@@ -45,6 +45,8 @@ class Overlay {
     void revealDock(bool show);
     bool dockFrame(double now);
     Layer background_, content_;
+    struct AppMenu;
+    std::unique_ptr<AppMenu> appMenu_;
     struct Tile { Layer layer; ComPtr<IDCompositionScaleTransform> scale; Spring spring; D2D1_RECT_F bounds; };
     std::vector<Tile> tiles_;
     std::vector<Entry> apps_;
@@ -105,6 +107,8 @@ class Overlay {
     bool coverButton(float x,float y) const;
     bool playerButton(float x,float y) const;
     bool compactIsland() const;
+    bool compactInput() const {return compactMode_ && compactIsland();}
+    float collapsedIslandHeight() const;
     void islandInput(bool passThrough);
     float dockControl(float x) const;
     int islandButton(float,float) const;
@@ -115,6 +119,8 @@ class Overlay {
     void hover(float x,float y);
     int tileAt(float x,float y) const;
     void menu(POINT p);
+    void showAppMenu(const Entry&,POINT);
+    void runAppMenuAction(unsigned row);
     void click(float x,float y);
     void attach(Layer&);
 public:

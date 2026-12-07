@@ -6,6 +6,7 @@
 
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <propkey.h>
 namespace {
 void glassControl(Renderer& gpu,D2D1_RECT_F bounds,float radius) {
     gpu.rounded(bounds,radius,D2D1::ColorF(1,1,1,.10f));
@@ -25,7 +26,7 @@ void glassSlider(Renderer& gpu,D2D1_RECT_F bounds,float displayed,bool dragging,
     gpu.rounded(bounds,radius,D2D1::ColorF(1,1,1,dragging?.55f:.30f),true);
 }
 constexpr float pitch=50,pad=9,dockH=54,side=38,iconTop=6,statusWidth=251;
-constexpr float compactW=182,compactH=26,openW=338,openH=128,coverSide=280;
+constexpr float compactW=182,normalH=32,compactH=26,openW=338,openH=128,coverSide=280;
 constexpr float controlsTop=77, controlsHeight=46, buttonY=21, buttonRadius=18;
 constexpr std::array<float,3> buttonCenters{36,82,128};
 constexpr float volumeLeft=161,volumeRight=320,volumeTop=3,volumeBottom=39;
@@ -33,12 +34,152 @@ constexpr std::array playbackCommands{MediaCommand::previous,MediaCommand::toggl
 
 auto color(float r,float g,float b,float a=1){return D2D1::ColorF(r,g,b,a);}
 auto rect(float l,float t,float r,float b){return D2D1::RectF(l,t,r,b);}
+bool launch(const fs::path& path) {
+    SHELLEXECUTEINFOW cmd{sizeof(cmd)};
+    cmd.nShow=SW_SHOWNORMAL;
+    if(!pinnedAppId(path).empty()) {
+        PIDLIST_ABSOLUTE item{};
+        if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&item,0,nullptr))) {
+            cmd.fMask=SEE_MASK_IDLIST;cmd.lpIDList=item;
+            const auto opened=ShellExecuteExW(&cmd);
+            CoTaskMemFree(item);
+            if(opened) return true;
+        }
+    }
+    cmd.fMask=0;cmd.lpIDList=nullptr;cmd.lpFile=path.c_str();
+    return ShellExecuteExW(&cmd)!=FALSE;
+}
 void activate(HWND window) {
     if (!IsWindow(window)) return;
     if (IsIconic(window)) ShowWindowAsync(window,SW_RESTORE);
     SetForegroundWindow(window);
 }
 }
+struct Overlay::AppMenu {
+    Overlay& dock;
+    HWND hwnd{},previous{};
+    ComPtr<IDCompositionTarget> target;
+    ComPtr<IDCompositionVisual> root;
+    GlassPanel pane;
+    Layer rows;
+    Entry app;
+    fs::path pinPath;
+    std::vector<std::pair<HWND,DWORD>> owners;
+    std::array<std::wstring,4> labels;
+    std::array<bool,4> enabled{};
+    int hover{-1};
+    bool open{};
+    static constexpr float width=280,pad=6,rowHeight=35,height=2*pad+4*rowHeight;
+
+    explicit AppMenu(Overlay& owner):dock(owner) {}
+    ~AppMenu() {
+        dismiss(false);
+        if(hwnd) DestroyWindow(hwnd);
+    }
+    void dismiss(bool restore) {
+        if(!open) return;
+        open=false;
+        const bool focused=GetForegroundWindow()==hwnd;
+        ShowWindow(hwnd,SW_HIDE);
+        SendMessageW(dock.actions_.host,WM_EXITMENULOOP,TRUE,0);
+        if(restore && focused && IsWindowVisible(previous)) SetForegroundWindow(previous);
+    }
+    void draw() {
+        const auto dpi=dock.monitor_.dpi;
+        auto& gpu=dock.gpu_;
+        gpu.paint(rows,px(width,dpi),px(height,dpi),dpi,[&]{
+            constexpr std::array symbols{L"",L"\uE718",L"\uE7E8",L"\uE711"};
+            for(unsigned i=0;i<labels.size();++i) {
+                const float y=pad+i*rowHeight;
+                const auto ink=enabled[i]?color(.97f,.98f,1):color(.79f,.84f,.92f,.48f);
+                if(int(i)==hover && enabled[i])
+                    glassControl(gpu,rect(pad,y+1,width-pad,y+rowHeight-1),8);
+                if(i==0) gpu.icon(app,rect(16,y+7,37,y+28));
+                else gpu.text(i==1 && app.pinned?L"\uE77A":symbols[i],rect(14,y,39,y+rowHeight),16,ink,false,true,true);
+                gpu.text(labels[i],rect(48,y,width-14,y+rowHeight),14,ink,i==0);
+            }
+        });
+        gpu.commit();
+    }
+    void backdrop() {
+        if(open) dock.glass_.render(pane,hwnd,root.Get(),float(px(14,dock.monitor_.dpi)));
+    }
+    void show(POINT pt) {
+        if(!hwnd) {
+            static const auto type=[] {
+                WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.lpfnWndProc=proc;
+                cls.lpszClassName=L"macOS-for-Windows.AppMenu";cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+                return RegisterClassW(&cls);
+            }();
+            require(type!=0);
+            require(CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,MAKEINTATOM(type),
+                L"Действия приложения",WS_POPUP,0,0,1,1,dock.hwnd_,nullptr,GetModuleHandleW(nullptr),this)!=nullptr);
+            excludeFromCapture(hwnd);
+            check(dock.gpu_.comp->CreateTargetForHwnd(hwnd,TRUE,&target));
+            check(dock.gpu_.comp->CreateVisual(&root));
+            check(target->SetRoot(root.Get()));
+        }
+        SetWindowTextW(hwnd,(L"Действия приложения — "+labels.front()).c_str());
+        const auto dpi=dock.monitor_.dpi;
+        const int w=px(width,dpi),h=px(height,dpi);
+        const auto& b=dock.monitor_.bounds;
+        if(rows.visual) check(root->RemoveVisual(rows.visual.Get()));
+        rows=dock.gpu_.surface(w,h);
+        check(root->AddVisual(rows.visual.Get(),TRUE,nullptr));
+        hover=-1;previous=GetForegroundWindow();
+        const int x=std::clamp(int(pt.x)-w/2,int(b.left),std::max(int(b.left),int(b.right)-w));
+        const int y=std::clamp(int(pt.y)-h-px(6,dpi),int(b.top),std::max(int(b.top),int(b.bottom)-h));
+        require(SetWindowPos(hwnd,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE));
+        open=true;
+        backdrop();draw();
+        SendMessageW(dock.actions_.host,WM_ENTERMENULOOP,TRUE,0);
+        ShowWindow(hwnd,SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+    int rowAt(LPARAM lp) const {
+        const auto dpi=dock.monitor_.dpi;
+        const float x=GET_X_LPARAM(lp)*96.f/dpi,y=GET_Y_LPARAM(lp)*96.f/dpi;
+        return x>=pad && x<width-pad && y>=pad && y<height-pad?int((y-pad)/rowHeight):-1;
+    }
+    static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+        auto self=reinterpret_cast<AppMenu*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
+        if(msg==WM_NCCREATE) {
+            self=static_cast<AppMenu*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            self->hwnd=hwnd;
+            SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
+        }
+        if(self && self->open) try {
+            switch(msg) {
+            case WM_ACTIVATE: if(LOWORD(wp)==WA_INACTIVE) self->dismiss(false);return 0;
+            case WM_MOUSEMOVE:{
+                const int item=self->rowAt(lp);
+                if(self->hover!=item) {self->hover=item;self->draw();}
+                return 0;
+            }
+            case WM_KEYDOWN:
+                if(wp==VK_ESCAPE) self->dismiss(true);
+                if(wp==VK_RETURN && self->hover>=0) self->dock.runAppMenuAction(unsigned(self->hover));
+                if(wp==VK_UP || wp==VK_DOWN) {
+                    const int dir=wp==VK_UP?-1:1;
+                    int item=self->hover<0?(dir==1?3:0):self->hover;
+                    for(unsigned i=0;i<self->enabled.size();++i) {
+                        item=(item+dir+4)%4;
+                        if(self->enabled[item]) {self->hover=item;self->draw();break;}
+                    }
+                }
+                return 0;
+            case WM_LBUTTONUP:{
+                const int item=self->rowAt(lp);
+                if(item>=0) self->dock.runAppMenuAction(unsigned(item));
+                return 0;
+            }
+            case WM_RBUTTONUP: self->dismiss(true);return 0;
+            }
+        } catch(...) {self->dismiss(true);PostMessageW(self->dock.actions_.host,msgFailure,0,0);return 0;}
+        return DefWindowProcW(hwnd,msg,wp,lp);
+    }
+};
+
 Overlay::Overlay(Renderer& gpu,Glass& glass,Monitor m,OverlayKind kind,Actions actions)
     : gpu_(gpu),glass_(glass),actions_(std::move(actions)),monitor_(std::move(m)),kind_(kind) {
     static const ATOM atom=[]{
@@ -64,10 +205,9 @@ Overlay::Overlay(Renderer& gpu,Glass& glass,Monitor m,OverlayKind kind,Actions a
             position();region();card();
         } else if(island()) {
             check(gpu_.comp->CreateRectangleClip(&islandClip_));
+            widthDip_=compactW;heightDip_=normalH;
             sizeIslandClip();
             check(root_->SetClip(islandClip_.Get()));
-            widthDip_=compactW;heightDip_=compactH;
-            islandInput(true);
             position();region();clock();
         } else {
             check(gpu_.comp->CreateVisual(&dockViewport_));
@@ -79,6 +219,7 @@ Overlay::Overlay(Renderer& gpu,Glass& glass,Monitor m,OverlayKind kind,Actions a
     } catch (...) {DestroyWindow(hwnd_); hwnd_=nullptr; throw;}
 }
 Overlay::~Overlay() {
+    appMenu_.reset();
     target_.Reset();
     if (hwnd_) DestroyWindow(hwnd_);
 }
@@ -123,8 +264,8 @@ void Overlay::position() {
     int x=b.left+(b.right-b.left-w)/2;
     int y=b.bottom-px(8,monitor_.dpi)-h;
     if(island()) {
-        x=std::min(x+int((b.right-b.left)*.09f),std::max(int(b.left),int(b.right-w)));
-        y=b.top+1;
+        if(compactMode_) x=std::min(x+int((b.right-b.left)*.09f),std::max(int(b.left),int(b.right-w)));
+        y=b.top+(compactMode_?1:px(6,monitor_.dpi));
     }
     if(popup()) {
         x=std::clamp(int(anchor_?anchor_->right-w:b.right-w-16),int(b.left),std::max(int(b.left),int(b.right-w)));
@@ -143,7 +284,9 @@ void Overlay::region() {
     }
 }
 float Overlay::glassRadius() const {
-    return isDock()?dockH/2:island()?std::lerp(compactH/2,24.f,std::clamp((heightDip_-compactH)/(coverSide-compactH),0.f,1.f)):20.f;
+    if(!island()) return isDock()?dockH/2:20.f;
+    const float h=collapsedIslandHeight();
+    return std::lerp(h/2,24.f,std::clamp((heightDip_-openH)/(coverSide-openH),0.f,1.f));
 }
 void Overlay::fadeIn() {
     if(popup() || !IsWindowVisible(hwnd_)) return;
@@ -158,6 +301,7 @@ void Overlay::fadeIn() {
     gpu_.commit();
 }
 void Overlay::backdrop() {
+    if(appMenu_) appMenu_->backdrop();
     if(IsWindowVisible(hwnd_)) glass_.render(pane_,hwnd_,root_.Get(),float(px(glassRadius(),monitor_.dpi)));
 }
 void Overlay::dock() {
@@ -246,15 +390,19 @@ void Overlay::visibility(HWND fg,bool launcherOpen) {
         return;
     }
     if(island()) {
-        const bool visible=IsWindowVisible(hwnd_)!=FALSE;
-        if(hide && visible) {
-            ShowWindow(hwnd_,SW_HIDE);
-            islandMoving_=false;KillTimer(hwnd_,6);
-            islandOpen_=islandPinned_=inside_=cover_=coverTransition_=false;
-            islandInput(true);
-            widthDip_=compactW;heightDip_=compactH;
-            position();islandContent();
-        } else if(!hide && !visible) ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
+        const bool compact=!launcherOpen && maximizedAtTop(fg,monitor_);
+        if(compactMode_!=compact) {
+            compactMode_=compact;
+            KillTimer(hwnd_,7);hoverPending_=false;
+            if(!islandOpen_ && !islandMoving_) {
+                inside_=false;
+                heightDip_=collapsedIslandHeight();
+                islandInput(compactMode_);
+            }
+            sizeIslandClip();position();region();
+            backdrop();islandContent();
+        }
+        if(!IsWindowVisible(hwnd_)) ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
     }
 }
 void Overlay::raise() {
@@ -270,7 +418,7 @@ void Overlay::pointer(POINT screen,bool keepDock,bool launcherOpen) {
         revealDock(!dockAutoHide_ || !dockCovered_ || keepDock || edgeReveal_);
         return;
     }
-    if(!island() || !compactIsland() || !IsWindowVisible(hwnd_)) return;
+    if(!island() || !compactInput() || !IsWindowVisible(hwnd_)) return;
     POINT local=screen;
     ScreenToClient(hwnd_,&local);
     RECT client{};
@@ -305,6 +453,7 @@ bool Overlay::dockFrame(double now) {
     }
     return dockMoving_;
 }
+float Overlay::collapsedIslandHeight() const {return compactMode_?compactH:normalH;}
 bool Overlay::compactIsland() const {
     return !islandOpen_ && !islandMoving_;
 }
@@ -321,13 +470,14 @@ void Overlay::islandInput(bool passThrough) {
     islandPassThrough_=passThrough;
 }
 bool Overlay::coverButton(float x,float y) const {
-    return (cover_ || inside_) && x>=widthDip_-30 && x<widthDip_-6 && y>=2 && y<(compactIsland()?24.f:28.f);
+    return (cover_ || inside_) && x>=widthDip_-30 && x<widthDip_-6 && y>=2 && y<(compactInput()?24.f:28.f);
 }
 bool Overlay::playerButton(float x,float y) const {
-    return compactIsland() && inside_ && x>=widthDip_-57 && x<widthDip_-33 && y>=2 && y<24;
+    return compactInput() && inside_ && x>=widthDip_-57 && x<widthDip_-33 && y>=2 && y<24;
 }
 void Overlay::expandIsland(bool open,bool cover) {
     if(islandOpen_==open && cover_==cover) return;
+    KillTimer(hwnd_,7);hoverPending_=false;
     islandInput(false);
     if(open && inside_) {
         TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd_,0};
@@ -350,10 +500,10 @@ bool Overlay::frame(double now) {
     double t=(now-islandEpoch_)/.22;
     const auto progress=float(springProgress(t));
     widthDip_=std::lerp(islandFromW_,cover_?coverSide:islandOpen_?openW:compactW,progress);
-    heightDip_=std::lerp(islandFromH_,cover_?coverSide:islandOpen_?openH:compactH,progress);
+    heightDip_=std::lerp(islandFromH_,cover_?coverSide:islandOpen_?openH:collapsedIslandHeight(),progress);
     islandMoving_=t<1;
     sizeIslandClip();position();backdrop();islandContent();
-    if(compactIsland()) islandInput(true);
+    if(compactIsland()) islandInput(compactMode_);
     return islandControlsFrame(now) || islandMoving_;
 }
 void Overlay::showVolume() {
@@ -706,16 +856,16 @@ void Overlay::islandContent() {
                       rect(79,13,widthDip_-54,42),17,white,true);
             gpu_.text(media_.artist.empty()?time_:media_.artist,rect(79,40,widthDip_-20,66),13,muted);
         } else {
-            gpu_.text(L"♫",rect(17,0,38,compactH),14,white);
-            gpu_.text(time_,rect(45,0,92,compactH),13,white,true);
-            if(!inside_) gpu_.text(power_,rect(106,0,150,compactH),11,muted);
-            if(!inside_ && !cover_) gpu_.text(L"•••",rect(154,0,174,compactH),11,white);
+            gpu_.text(L"♫",rect(17,0,38,collapsedIslandHeight()),14,white);
+            gpu_.text(time_,rect(45,0,92,collapsedIslandHeight()),13,white,true);
+            if(!inside_ || !compactMode_) gpu_.text(power_,rect(106,0,150,collapsedIslandHeight()),11,muted);
+            if(!inside_ && !cover_) gpu_.text(L"•••",rect(154,0,174,collapsedIslandHeight()),11,white);
         }
         if(inside_ || cover_) {
-            const auto button=rect(widthDip_-30,compactIsland()?2.f:4.f,widthDip_-6,compactIsland()?24.f:28.f);
+            const auto button=rect(widthDip_-30,compactInput()?2.f:4.f,widthDip_-6,compactInput()?24.f:28.f);
             gpu_.rounded(button,8,color(.13f,.16f,.23f,.58f));
             glassControl(gpu_,button,8);
-            if(compactIsland()) {
+            if(compactInput()) {
                 const auto player=rect(widthDip_-57,2,widthDip_-33,24);
                 glassControl(gpu_,player,8);
                 gpu_.text(L"♫",player,13,white,true,true);
@@ -874,7 +1024,7 @@ void Overlay::click(float x,float y) {
         } else if(playerButton(x,y)) {
             islandPinned_=true;
             expandIsland(true);
-        } else if(cover_ || compactIsland()) return;
+        } else if(cover_ || compactInput()) return;
         else if(controlsVisible() && y>=controlsTop) {
             if(int button=islandButton(x,y);button>=0 && media_.session) actions_.media(playbackCommands[button]);
         } else {
@@ -895,9 +1045,7 @@ void Overlay::click(float x,float y) {
         auto& e=apps_[n-1];
         if (!e.windows.empty()) PostMessageW(actions_.host,msgDockToggle,0,reinterpret_cast<LPARAM>(e.windows.front()));
         else if (auto p=launchPath(e.file)) {
-            SHELLEXECUTEINFOW cmd{sizeof(cmd)};
-            cmd.lpFile=p->c_str();cmd.nShow=SW_SHOWNORMAL;
-            if(!ShellExecuteExW(&cmd)) return;
+            if(!launch(*p)) return;
             ComPtr<IDCompositionAnimation> bounce;
             check(gpu_.comp->CreateAnimation(&bounce));
             const float baseline=float(px(tiles_[n].bounds.top,monitor_.dpi));
@@ -912,22 +1060,113 @@ void Overlay::click(float x,float y) {
         }
     }
 }
+void Overlay::showAppMenu(const Entry& app,POINT pt) {
+    if(!appMenu_) appMenu_=std::make_unique<AppMenu>(*this);
+    auto& menu=*appMenu_;
+    menu.dismiss(false);
+    menu.app=app;
+    menu.owners.clear();
+    for(auto window:app.windows) {
+        DWORD pid{};
+        GetWindowThreadProcessId(window,&pid);
+        if(pid) menu.owners.emplace_back(window,pid);
+    }
+
+    std::wstring name;
+    fs::path registered;
+    if(!app.appId.empty()) {
+        auto path=std::wstring(appsFolder)+app.appId;
+        SHFILEINFOW info{};
+        if(pinnedAppId(fs::path(path)).size() &&
+           SHGetFileInfoW(path.c_str(),0,&info,sizeof(info),SHGFI_DISPLAYNAME)) {
+            registered=path;
+            name=info.szDisplayName;
+        } else {
+            PIDLIST_ABSOLUTE id{};
+            if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&id,0,nullptr))) {
+                if(SHGetFileInfoW(reinterpret_cast<LPCWSTR>(id),0,&info,sizeof(info),SHGFI_PIDL|SHGFI_DISPLAYNAME))
+                    name=info.szDisplayName;
+                CoTaskMemFree(id);
+                registered=path;
+            }
+        }
+    }
+    if(name.empty() && app.file.is_absolute()) {
+        ComPtr<IPropertyStore> details;
+        if(SUCCEEDED(SHGetPropertyStoreFromParsingName(app.file.c_str(),nullptr,GPS_DEFAULT,IID_PPV_ARGS(&details)))) {
+            PROPVARIANT value{};
+            if(SUCCEEDED(details->GetValue(PKEY_FileDescription,&value)) && value.vt==VT_LPWSTR && value.pwszVal)
+                name=value.pwszVal;
+            PropVariantClear(&value);
+        }
+        if(name.empty()) name=app.file.stem().wstring();
+    }
+
+    menu.pinPath=app.pinned?app.file:registered;
+    if(menu.pinPath.empty()) if(auto path=launchPath(app.file)) menu.pinPath=*path;
+    menu.labels={name.empty()?app.title:name,
+        app.pinned?L"Открепить от панели задач":L"Закрепить на панели задач",
+        L"Завершить задачу",L"Закрыть окно"};
+    menu.enabled={true,!menu.pinPath.empty(),!menu.owners.empty(),!menu.owners.empty()};
+    menu.show(pt);
+}
+void Overlay::runAppMenuAction(unsigned row) {
+    auto& menu=*appMenu_;
+    if(!menu.open || !menu.enabled[row]) return;
+    menu.dismiss(true);
+    if(row==1) {
+        actions_.pin(menu.pinPath,!menu.app.pinned);
+        return;
+    }
+    auto sameOwner=[](HWND window,DWORD expected) {
+        DWORD current{};
+        GetWindowThreadProcessId(window,&current);
+        return current==expected;
+    };
+    if(row==0) {
+        for(auto [window,pid]:menu.owners) {
+            if(sameOwner(window,pid)) {activate(window);return;}
+        }
+        if(auto path=launchPath(menu.pinPath.empty()?menu.app.file:menu.pinPath)) {
+            launch(*path);
+        }
+        return;
+    }
+    if(row==3) {
+        for(auto [window,pid]:menu.owners) if(sameOwner(window,pid)) PostMessageW(window,WM_CLOSE,0,0);
+        return;
+    }
+
+    DWORD shellPid{};
+    GetWindowThreadProcessId(GetShellWindow(),&shellPid);
+    std::set<DWORD> handled;
+    bool failed=false;
+    for(auto [window,pid]:menu.owners) {
+        if(!sameOwner(window,pid) || !handled.insert(pid).second) continue;
+        // A shared host can own windows belonging to different app groups.
+        const bool shared=std::any_of(apps_.begin(),apps_.end(),[&](const Entry& entry){
+            return std::any_of(entry.windows.begin(),entry.windows.end(),[&](HWND peer){
+                return sameOwner(peer,pid) && std::none_of(menu.owners.begin(),menu.owners.end(),
+                    [&](const auto& owner){return owner.first==peer && owner.second==pid;});
+            });
+        });
+        if(pid==shellPid || pid==GetCurrentProcessId() || shared) {failed=true;continue;}
+        Handle process(OpenProcess(PROCESS_TERMINATE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));
+        if(!process.value || GetProcessId(process.value)!=pid || !sameOwner(window,pid) ||
+           !TerminateProcess(process.value,1)) failed=true;
+    }
+    if(failed) MessageBoxW(hwnd_,L"Не удалось завершить один или несколько процессов приложения.",
+                            L"Завершить задачу",MB_OK|MB_ICONINFORMATION);
+}
 void Overlay::menu(POINT pt) {
     POINT local=pt; ScreenToClient(hwnd_,&local);
-    int idx=isDock()?tileAt(local.x*96.f/monitor_.dpi,local.y*96.f/monitor_.dpi)-1:-1;
+    int idx=isDock()?tileAt(local.x*96.f/monitor_.dpi,local.y*96.f/monitor_.dpi-heightDip_*dockOffset_)-1:-1;
+    if(idx>=0) {
+        showAppMenu(apps_[idx],pt);
+        return;
+    }
     HMENU menu=CreatePopupMenu(); if (!menu) return;
     struct MenuCleanup {HMENU h; ~MenuCleanup(){DestroyMenu(h);}} cleanup{menu};
-    std::optional<Entry> selected;
-    if (idx>=0) {
-        selected=apps_[idx];
-        auto& e=*selected; AppendMenuW(menu,MF_STRING|MF_DISABLED,0,e.title.c_str());
-        if (!e.file.empty()) AppendMenuW(menu,MF_STRING,1,e.pinned?L"Открепить":L"Закрепить на панели");
-        for (size_t i=0;i<e.windows.size();++i) {
-            wchar_t name[256]{}; GetWindowTextW(e.windows[i],name,256);
-            AppendMenuW(menu,MF_STRING,1000+i,name);
-        }
-        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-    }
     if(isDock()) AppendMenuW(menu,MF_STRING|(dockAutoHide_?MF_CHECKED:MF_UNCHECKED),toggleDockAutoHide,L"Автоскрытие Dock");
     AppendMenuW(menu,MF_STRING,openConfig,L"Открыть папку настроек");
     AppendMenuW(menu,MF_STRING,reloadConfig,L"Перечитать настройки");
@@ -936,9 +1175,7 @@ void Overlay::menu(POINT pt) {
     SetForegroundWindow(actions_.host);
     int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,actions_.host,nullptr);
     if(GetForegroundWindow()==actions_.host && IsWindowVisible(previous)) SetForegroundWindow(previous);
-    if (cmd==1 && selected) actions_.pin(selected->file,!selected->pinned);
-    else if (cmd>=1000 && selected && size_t(cmd-1000)<selected->windows.size()) activate(selected->windows[cmd-1000]);
-    else if (cmd) PostMessageW(actions_.host,WM_COMMAND,cmd,0);
+    if(cmd) PostMessageW(actions_.host,WM_COMMAND,cmd,0);
 }
 LRESULT CALLBACK Overlay::proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     auto self=reinterpret_cast<Overlay*>(GetWindowLongPtrW(h,GWLP_USERDATA));
@@ -955,7 +1192,7 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
     if(isDock()) y-=heightDip_*dockOffset_;
     switch(msg) {
     case WM_NCHITTEST:
-        if(island() && compactIsland()) {
+        if(island() && compactInput()) {
             POINT point{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
             ScreenToClient(hwnd_,&point);
             const float dx=point.x*96.f/monitor_.dpi,dy=point.y*96.f/monitor_.dpi;
@@ -973,7 +1210,7 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
     case WM_DPICHANGED:PostMessageW(actions_.host,msgDisplays,0,0);return 0;
     case WM_SIZE:if(widthDip_>0) region();return 0;
     case WM_MOUSEMOVE: {
-        if(island() && compactIsland()) return 0;
+        if(island() && compactInput()) return 0;
         if(islandControls_.dragging) {updateIslandVolume(x);return 0;}
         if(dragging_) {moveSlider(x);return 0;}
         if(!inside_) {
@@ -987,6 +1224,9 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
             if(bellHover_!=bell) {bellHover_=bell;dockStatus();}
             hover(x,y);
         } else if(island()) {
+            const bool delay=!compactMode_ && !islandOpen_ && !coverButton(x,y);
+            if(delay && !hoverPending_) hoverPending_=SetTimer(hwnd_,7,180,nullptr)!=0;
+            else if(!delay && hoverPending_) {KillTimer(hwnd_,7);hoverPending_=false;}
             if(controlsVisible()) {
                 const auto button=islandButton(x,y);
                 if(islandControls_.hover!=button) {islandControls_.hover=button;animateIslandControls();}
@@ -995,13 +1235,14 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
         return 0;
     }
     case WM_MOUSELEAVE:
-        if(island() && compactIsland()) return 0;
+        if(island() && compactInput()) return 0;
         inside_=false;
         if(isDock()) {
             if(bellHover_) {bellHover_=false;dockStatus();}
             hover(-10000,-10000);
         }
         if(island()) {
+            KillTimer(hwnd_,7);hoverPending_=false;
             if(!cover_) islandContent();
             islandControls_.hover=-1;
             animateIslandControls();
@@ -1011,12 +1252,17 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
     case WM_TIMER:
         if(w==3 && isDock()) {KillTimer(hwnd_,3);dockStatus();}
         if(w==5 && volume()) {KillTimer(hwnd_,5);ShowWindow(hwnd_,SW_HIDE);mixer_.clear();}
+        if(w==7 && island()) {
+            KillTimer(hwnd_,7);hoverPending_=false;
+            if(!compactMode_ && inside_ && !islandOpen_) expandIsland(true);
+        }
         if(w==6 && island()) {
             KillTimer(hwnd_,6);
             if(!islandPinned_ && !islandControls_.dragging && islandControls_.pressed<0) expandIsland(false);
         }
         return 0;
     case WM_LBUTTONDOWN:
+        if(appMenu_ && appMenu_->open) appMenu_->dismiss(true);
         if(island() && controlsVisible()) {
             auto& c=islandControls_;
             const float sliderY=y-controlsTop;

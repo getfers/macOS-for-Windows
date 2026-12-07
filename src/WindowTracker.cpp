@@ -1,4 +1,5 @@
 #include "WindowTracker.h"
+#include "Config.h"
 #include <appmodel.h>
 #include <propkey.h>
 #include <shobjidl.h>
@@ -103,7 +104,7 @@ std::vector<Entry> WindowTracker::collect(const std::vector<fs::path>& pins) {
     }
     changed_.clear();
     std::vector<Entry> list;
-    for (const auto& p : pins) list.push_back({p,p.stem().wstring(),{},true,{}});
+    for (const auto& p : pins) list.push_back({p,p.stem().wstring(),{},true,std::wstring(pinnedAppId(p))});
     for (const auto& [h,row]:known_) {
         const auto i=std::find_if(list.begin(),list.end(),[&](const auto& e){
             if(!e.appId.empty() && !row.appId.empty()) return samePath(e.appId,row.appId);

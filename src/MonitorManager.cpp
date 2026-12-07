@@ -39,6 +39,15 @@ bool appBounds(HWND h,RECT& r) {
     return SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))) || GetWindowRect(h,&r);
 }
 }
+bool maximizedAtTop(HWND h,const Monitor& m) {
+    RECT bounds{};
+    if(!appBounds(h,bounds) || MonitorFromWindow(h,MONITOR_DEFAULTTONULL)!=m.handle) return false;
+    if(IsZoomed(h)) return true;
+    const auto& screen=m.bounds;
+    const int tolerance=px(2,m.dpi);
+    return bounds.top<=screen.top+tolerance && bounds.left<=screen.left+tolerance &&
+           bounds.right>=screen.right-tolerance && bounds.bottom>=m.work.bottom-tolerance;
+}
 bool coversMonitor(HWND h, const Monitor& m) {
     if (IsZoomed(h) && (GetWindowLongPtrW(h,GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
     RECT r{};
