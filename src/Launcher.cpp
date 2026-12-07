@@ -12,10 +12,37 @@ std::wstring fold(std::wstring text) {
     return text;
 }
 }
-Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host) : host_(host),renderer_(renderer),glass_(glass) {}
+Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host)
+    : load_(std::make_shared<Load>()),host_(host),renderer_(renderer),glass_(glass) {
+    worker_=std::jthread([load=load_,host](std::stop_token stop){
+        if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE))) return;
+        struct Apartment {~Apartment(){CoUninitialize();}} apartment;
+        std::vector<AppItem> items;
+        try {items=enumerate(stop);} catch (...) {}
+        if(stop.stop_requested()) return;
+        {
+            std::lock_guard lock(load->lock);
+            load->ready=items;
+        }
+        PostMessageW(host,msgLauncherReady,0,0);
+        for(size_t start=0;start<items.size() && !stop.stop_requested();start+=12) {
+            std::vector<std::pair<size_t,std::shared_ptr<void>>> batch;
+            const auto end=std::min(start+12,items.size());
+            for(size_t i=start;i<end && !stop.stop_requested();++i)
+                if(auto icon=Renderer::loadShellIcon(items[i].path))
+                    batch.emplace_back(i,std::shared_ptr<void>(icon,[](void* h){DestroyIcon(static_cast<HICON>(h));}));
+            if(batch.empty()) continue;
+            {
+                std::lock_guard lock(load->lock);
+                for(auto& entry:batch) load->icons.push_back(std::move(entry));
+            }
+            PostMessageW(host,msgLauncherReady,0,0);
+        }
+    });
+}
 Launcher::~Launcher() { if (window_) DestroyWindow(window_); }
-void Launcher::enumerate() {
-    items_.clear();
+std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
+    std::vector<AppItem> items;
     ComPtr<IShellItem> folder;
     ComPtr<IEnumShellItems> apps;
     if(SUCCEEDED(SHCreateItemInKnownFolder(FOLDERID_AppsFolder,0,nullptr,IID_PPV_ARGS(&folder))))
@@ -29,9 +56,9 @@ void Launcher::enumerate() {
            SUCCEEDED(details->GetString(PKEY_AppUserModel_ID,&id)) && id && *id)
             key=L"appid:"+fold(id);
         CoTaskMemFree(id);
-        if(known.insert(key).second) items_.push_back({name,path});
+        if(known.insert(key).second) items.push_back({name,path,fold(name),{}});
     };
-    for (ComPtr<IShellItem> item;apps && apps->Next(1,item.ReleaseAndGetAddressOf(),nullptr)==S_OK;) {
+    for (ComPtr<IShellItem> item;!stop.stop_requested() && apps && apps->Next(1,item.ReleaseAndGetAddressOf(),nullptr)==S_OK;) {
         PWSTR name{},path{};
         auto hr=item->GetDisplayName(SIGDN_NORMALDISPLAY,&name);
         if (SUCCEEDED(hr) && SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING,&path)))
@@ -46,7 +73,7 @@ void Launcher::enumerate() {
         std::error_code error;
         fs::recursive_directory_iterator file(path,fs::directory_options::skip_permission_denied,error),end;
         CoTaskMemFree(path);
-        while(file!=end && !error) {
+        while(!stop.stop_requested() && file!=end && !error) {
             const auto shortcut=file->path();
             if((samePath(shortcut.extension(),L".lnk") || samePath(shortcut.extension(),L".url")) &&
                 file->is_regular_file(error)) {
@@ -60,9 +87,30 @@ void Launcher::enumerate() {
             if(!error) file.increment(error);
         }
     }
-    std::stable_sort(items_.begin(),items_.end(),[](const auto& a,const auto& b){
+    std::stable_sort(items.begin(),items.end(),[](const auto& a,const auto& b){
         return CompareStringOrdinal(a.name.c_str(),-1,b.name.c_str(),-1,TRUE)==CSTR_LESS_THAN;
     });
+    return items;
+}
+void Launcher::prepare() {
+    bool redraw=false;
+    std::vector<std::pair<size_t,std::shared_ptr<void>>> icons;
+    {
+        std::lock_guard lock(load_->lock);
+        if(load_->ready) {
+            items_=std::move(*load_->ready);
+            load_->ready.reset();
+            loaded_=redraw=true;
+        }
+        icons.swap(load_->icons);
+    }
+    const auto start=visible_.begin()+std::min(page_*columns_*rows_,visible_.size());
+    const auto end=visible_.begin()+std::min((page_+1)*columns_*rows_,visible_.size());
+    for(auto& [index,icon]:icons) {
+        items_[index].bitmap=renderer_.iconBitmap(CopyIcon(static_cast<HICON>(icon.get())));
+        redraw=redraw || std::find(start,end,index)!=end;
+    }
+    if(visible() && redraw) draw();
 }
 void Launcher::toggle(const Monitor& monitor,int dockTop) {
     if (window_ && IsWindowVisible(window_) && !closing_) {close();return;}
@@ -82,15 +130,12 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
         check(target_->SetRoot(root_.Get()));
     }
     closing_=false;
-    enumerate();query_.clear();page_=0;monitor_=monitor;
+    query_.clear();page_=0;monitor_=monitor;
     const auto& b=monitor.bounds;
     const int bottom=dockTop-14;
-    // The reference panel occupies 69% of the screen width and 74% of its height.
-    // Scale its contents uniformly, respecting readable sizes on small desktops.
-    const float fit=std::min((b.right-b.left)*.69f/760,(b.bottom-b.top)*.74f/455);
-    layoutDpi_=UINT(std::lround(96*std::clamp(fit,.85f*monitor.dpi/96,1.8f*monitor.dpi/96)));
-    width_=std::min(760.f,(b.right-b.left)*96.f/layoutDpi_-24);
-    height_=std::min(455.f,(bottom-b.top)*96.f/layoutDpi_-12);
+    layoutDpi_=monitor.dpi;
+    width_=std::min(680.f,(b.right-b.left)*96.f/layoutDpi_-24);
+    height_=std::min(460.f,(bottom-b.top)*96.f/layoutDpi_-12);
     columns_=std::clamp(int((width_-2*gridInset_)/90),1,6);
     rows_=std::clamp(int((height_-gridTop_-28)/rowHeight_),1,4);
     int w=px(width_,layoutDpi_),h=px(height_,layoutDpi_);
@@ -98,13 +143,24 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
     glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
     draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
     ShowWindow(window_,SW_SHOW);
-    SetForegroundWindow(window_);SetFocus(window_);
+    if(!SetForegroundWindow(window_) || GetForegroundWindow()!=window_) {
+        const DWORD ourThread=GetCurrentThreadId();
+        const DWORD foregroundThread=GetWindowThreadProcessId(GetForegroundWindow(),nullptr);
+        // The global Win hook consumes the key, so another process can still
+        // own the foreground queue when the launcher command arrives.
+        if(foregroundThread && foregroundThread!=ourThread && AttachThreadInput(ourThread,foregroundThread,TRUE)) {
+            SetForegroundWindow(window_);
+            SetFocus(window_);
+            AttachThreadInput(ourThread,foregroundThread,FALSE);
+        }
+    }
+    if(GetForegroundWindow()==window_) SetFocus(window_);
 }
 void Launcher::draw() {
     const auto term=fold(query_);
     visible_.clear();
     for(size_t i=0;i<items_.size();++i)
-        if(fold(items_[i].name).find(term)!=std::wstring::npos) visible_.push_back(i);
+        if(items_[i].searchName.find(term)!=std::wstring::npos) visible_.push_back(i);
     const auto capacity=size_t(columns_*rows_);
     page_=std::min(page_,visible_.empty()?0:(visible_.size()-1)/capacity);
     if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
@@ -121,7 +177,7 @@ void Launcher::draw() {
             float left=gridInset_+float(n%columns_)*cell,top=gridTop_+float(n/columns_)*rowHeight_;
             float middle=left+cell/2;
             const float iconTop=top+24-iconHalf;
-            renderer_.shellIcon(app.path,rect(middle-iconHalf,iconTop,middle+iconHalf,iconTop+2*iconHalf));
+            if(app.bitmap) renderer_.dc->DrawBitmap(app.bitmap.Get(),rect(middle-iconHalf,iconTop,middle+iconHalf,iconTop+2*iconHalf));
             auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
             if(cutoff!=std::wstring::npos) {
                 renderer_.text(app.name.substr(0,cutoff),rect(left+4,top+46,left+cell-4,top+60),captionSize,ink,false,true);
@@ -133,7 +189,7 @@ void Launcher::draw() {
                 renderer_.text(label,rect(left+4,top+46,left+cell-4,top+66),captionSize,ink,false,true);
             }
         }
-        if(visible_.empty()) renderer_.text(L"Приложения не найдены",rect(25,92,width_-25,141),16,ink);
+        if(visible_.empty()) renderer_.text(loaded_?L"Приложения не найдены":L"Загрузка приложений…",rect(25,92,width_-25,141),16,ink);
         if(visible_.size()>capacity) {
             auto pages=std::to_wstring(page_+1)+L" / "+std::to_wstring((visible_.size()+capacity-1)/capacity);
             renderer_.text(pages,rect(width_-95,height_-29,width_-12,height_-4),13,ink);
@@ -150,7 +206,7 @@ void Launcher::fade(float from,float to) {
 }
 bool Launcher::frame(double now) {
     if(!moving_) return false;
-    double t=(now-started_)/.16;
+    double t=(now-started_)/.18;
     opacity_=std::lerp(from_,to_,float(springProgress(t)));
     check(effect_->SetOpacity(opacity_));
     check(panel_.visual->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
@@ -179,7 +235,7 @@ void Launcher::launch(size_t index) {
     PIDLIST_ABSOLUTE pidl{};
     if(SUCCEEDED(SHParseDisplayName(items_[visible_[index]].path.c_str(),nullptr,&pidl,0,nullptr))) {
         SHELLEXECUTEINFOW cmd{sizeof(cmd)};
-        cmd.fMask=SEE_MASK_IDLIST;cmd.lpIDList=pidl;cmd.nShow=SW_SHOWNORMAL;
+        cmd.hwnd=window_;cmd.fMask=SEE_MASK_IDLIST;cmd.lpIDList=pidl;cmd.nShow=SW_SHOWNORMAL;
         const auto opened=ShellExecuteExW(&cmd);
         CoTaskMemFree(pidl);
         if(opened) hide();

@@ -16,76 +16,76 @@ DWORD waitForGuard(DWORD count,const HANDLE* handles) {
     }
 }
 struct Bar { HWND hwnd; DWORD pid; bool visible; };
-struct WorkArea { RECT bounds, original; };
 bool isBar(HWND h) {
     wchar_t cls[64]{};
     GetClassNameW(h, cls, 64);
-    return !wcscmp(cls,L"Shell_TrayWnd");
+    return !wcscmp(cls,L"Shell_TrayWnd") || !wcscmp(cls,L"Shell_SecondaryTrayWnd");
 }
 struct ShellSession {
     std::vector<Bar> windows;
-    std::map<std::wstring, WorkArea> areas;
+    std::optional<Monitor> selected;
+    volatile LONG64* requested;
+
+    explicit ShellSession(volatile LONG64* choice):requested(choice) {}
 
     void hide(HWND h) {
-        if (!isBar(h)) return;
-        DWORD pid{};
-        GetWindowThreadProcessId(h,&pid);
+        if(!selected || !isBar(h) || MonitorFromWindow(h,MONITOR_DEFAULTTONULL)!=selected->handle) return;
+        DWORD pid{};GetWindowThreadProcessId(h,&pid);
         auto found=std::find_if(windows.begin(),windows.end(),[&](const Bar& bar){
             return bar.hwnd==h && bar.pid==pid;
         });
-        if (found==windows.end()) windows.push_back({h,pid,IsWindowVisible(h)!=FALSE});
-        if (IsWindowVisible(h)) ShowWindow(h,SW_HIDE);
+        if(found==windows.end()) windows.push_back({h,pid,IsWindowVisible(h)!=FALSE});
+        if(IsWindowVisible(h)) ShowWindow(h,SW_HIDE);
+    }
+
+    void restore(const std::vector<Monitor>& screens) noexcept {
+        for(auto& b:windows) {
+            DWORD pid{};
+            GetWindowThreadProcessId(b.hwnd,&pid);
+            if(pid==b.pid && isBar(b.hwnd) && (IsWindowVisible(b.hwnd)!=FALSE)!=b.visible)
+                ShowWindow(b.hwnd,b.visible?SW_SHOWNA:SW_HIDE);
+        }
+        windows.clear();
+        if(selected) {
+            for(const auto& current:screens) if(current.device==selected->device) {
+                RECT work=relocateWork(selected->work,selected->bounds,current.bounds);
+                SystemParametersInfoW(SPI_SETWORKAREA,0,&work,0);
+                break;
+            }
+        }
+        selected.reset();
     }
 
     void apply() {
         auto screens=monitors();
-        for(const auto& m:screens) {
-            if(m.primary) continue;
-            auto old=areas.find(m.device);
-            if(old==areas.end()) continue;
-            RECT restored=relocateWork(old->second.original,old->second.bounds,m.bounds);
-            if(!EqualRect(&restored,&m.work))
-                require(SystemParametersInfoW(SPI_SETWORKAREA,0,&restored,SPIF_SENDCHANGE));
-            areas.erase(old);
+        auto requestedMonitor=reinterpret_cast<HMONITOR>(InterlockedCompareExchange64(requested,0,0));
+        auto next=std::find_if(screens.begin(),screens.end(),[&](const Monitor& m){return m.handle==requestedMonitor;});
+        if(selected && (next==screens.end() || next->device!=selected->device)) {
+            restore(screens);
+            screens=monitors();
+            next=std::find_if(screens.begin(),screens.end(),[&](const Monitor& m){return m.handle==requestedMonitor;});
         }
-        auto display=std::find_if(screens.begin(),screens.end(),[](const Monitor& m){return m.primary;});
-        if(display==screens.end()) return;
-        auto& m=*display;
-        auto [it,fresh]=areas.try_emplace(m.device,WorkArea{m.bounds,m.work});
-        if(!fresh) {
-            it->second.original=relocateWork(it->second.original,it->second.bounds,m.bounds);
-            it->second.bounds=m.bounds;
+        if(next==screens.end()) return;
+        if(!selected) selected=*next;
+        else {
+            selected->work=relocateWork(selected->work,selected->bounds,next->bounds);
+            selected->bounds=next->bounds;
+            selected->handle=next->handle;
         }
-        std::erase_if(windows,[](const Bar& bar){return !isBar(bar.hwnd);});
         hide(FindWindowW(L"Shell_TrayWnd",nullptr));
-        RECT full=m.bounds;
-        if(!EqualRect(&m.work,&full))
-            require(SystemParametersInfoW(SPI_SETWORKAREA,0,&full,SPIF_SENDCHANGE));
+        for(HWND h=nullptr;(h=FindWindowExW(nullptr,h,L"Shell_SecondaryTrayWnd",nullptr));) hide(h);
+        RECT full=next->bounds;
+        require(SystemParametersInfoW(SPI_SETWORKAREA,0,&full,0));
     }
     ~ShellSession() noexcept {
-        for (auto& b : windows) {
-            DWORD pid{};
-            GetWindowThreadProcessId(b.hwnd,&pid);
-            if (pid==b.pid && isBar(b.hwnd) && (IsWindowVisible(b.hwnd)!=FALSE)!=b.visible)
-                ShowWindow(b.hwnd,b.visible?SW_SHOWNA:SW_HIDE);
-        }
-        try {
-            for (const auto& m : monitors()) {
-                auto it = areas.find(m.device);
-                if (it == areas.end()) continue;
-                auto& a = it->second;
-                RECT r = relocateWork(a.original,a.bounds,m.bounds);
-                if (!EqualRect(&r,&m.work))
-                    SystemParametersInfoW(SPI_SETWORKAREA,0,&r,SPIF_SENDCHANGE);
-            }
-        } catch (...) {}
+        try {restore(monitors());} catch (...) {restore({});}
     }
 };
 }
 
 int runRecovery(const wchar_t* handles) {
-    HANDLE h[4]{};
-    for (int i = 0; i < 4; ++i) {
+    HANDLE h[5]{};
+    for (int i = 0; i < 5; ++i) {
         wchar_t* end{};
         if (*handles!=L' ') return 2;
         const wchar_t* first=handles+1;
@@ -96,14 +96,24 @@ int runRecovery(const wchar_t* handles) {
     }
     if (*handles || !GetProcessId(h[0]) || GetProcessId(h[0]) == GetCurrentProcessId()) return 2;
     SetProcessShutdownParameters(0x100,0);
-    ShellSession session;
+    auto view=MapViewOfFile(h[4],FILE_MAP_WRITE,0,0,sizeof(LONG64));
+    if(!view) return 2;
+    struct Mapping {void* view;~Mapping(){UnmapViewOfFile(view);}} mapping{view};
+    ShellSession session(static_cast<volatile LONG64*>(view));
     if (WaitForMultipleObjects(2,h,FALSE,0) != WAIT_TIMEOUT) return 0;
     static ShellSession* active{};
     active=&session;
     const auto hook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_SHOW,nullptr,
         [](HWINEVENTHOOK,DWORD,HWND window,LONG object,LONG child,DWORD,DWORD) {
             if (object!=OBJID_WINDOW || child!=CHILDID_SELF) return;
-            try { active->hide(window); } catch (...) { PostQuitMessage(1); }
+            try {
+                active->hide(window);
+                if(active->selected && isBar(window) &&
+                   MonitorFromWindow(window,MONITOR_DEFAULTTONULL)==active->selected->handle) {
+                    RECT full=active->selected->bounds;
+                    SystemParametersInfoW(SPI_SETWORKAREA,0,&full,0);
+                }
+            } catch (...) { PostQuitMessage(1); }
         },0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     require(hook!=nullptr);
     struct Hook { HWINEVENTHOOK value; ~Hook(){ UnhookWinEvent(value); } } subscription{hook};
@@ -122,11 +132,16 @@ int runRecovery(const wchar_t* handles) {
     }
 }
 
-void TaskbarController::start(HANDLE singleton) {
+void TaskbarController::start(HANDLE singleton,HMONITOR monitor) {
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
     stop_.value = CreateEventW(&sa,TRUE,FALSE,nullptr);
     refresh_.value = CreateEventW(&sa,FALSE,FALSE,nullptr);
     ready_.value = CreateEventW(&sa,TRUE,FALSE,nullptr);
+    selection_.value=CreateFileMappingW(INVALID_HANDLE_VALUE,&sa,PAGE_READWRITE,0,sizeof(LONG64),nullptr);
+    require(selection_.value!=nullptr);
+    requested_=static_cast<volatile LONG64*>(MapViewOfFile(selection_.value,FILE_MAP_WRITE,0,0,sizeof(LONG64)));
+    require(requested_!=nullptr);
+    InterlockedExchange64(requested_,reinterpret_cast<LONG64>(monitor));
     Handle parent;
     require(stop_.value && refresh_.value && ready_.value);
     require(DuplicateHandle(GetCurrentProcess(),GetCurrentProcess(),GetCurrentProcess(),&parent.value,
@@ -134,7 +149,7 @@ void TaskbarController::start(HANDLE singleton) {
     // Keep the session name alive through restoration, even if the UI is killed and relaunched.
     Handle lock;
     require(DuplicateHandle(GetCurrentProcess(),singleton,GetCurrentProcess(),&lock.value,SYNCHRONIZE,TRUE,0));
-    HANDLE inherit[]{parent.value,stop_.value,refresh_.value,ready_.value,lock.value};
+    HANDLE inherit[]{parent.value,stop_.value,refresh_.value,ready_.value,selection_.value,lock.value};
     SIZE_T size{};
     InitializeProcThreadAttributeList(nullptr,1,0,&size);
     std::vector<BYTE> storage(size);
@@ -146,7 +161,7 @@ void TaskbarController::start(HANDLE singleton) {
     require(UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),nullptr,nullptr));
     auto path = exeName();
     std::wstring cmd = L"\"" + path + L"\" --recover";
-    for (size_t i=0;i<4;++i) cmd += L" " + std::to_wstring(reinterpret_cast<uintptr_t>(inherit[i]));
+    for (size_t i=0;i<5;++i) cmd += L" " + std::to_wstring(reinterpret_cast<uintptr_t>(inherit[i]));
     PROCESS_INFORMATION pi{};
     require(CreateProcessW(path.c_str(),cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT,
                            nullptr,nullptr,&si.StartupInfo,&pi));
@@ -156,7 +171,11 @@ void TaskbarController::start(HANDLE singleton) {
     if (waitForGuard(2,waits) != WAIT_OBJECT_0+1)
         throw std::runtime_error("Explorer recovery process could not start");
 }
+void TaskbarController::select(HMONITOR monitor) {
+    if(requested_) {InterlockedExchange64(requested_,reinterpret_cast<LONG64>(monitor));refresh();}
+}
 void TaskbarController::stop() noexcept {
     if (stop_.value) SetEvent(stop_.value);
     if (process_.value) waitForGuard(1,&process_.value);
+    if(requested_) {UnmapViewOfFile(const_cast<LONG64*>(requested_));requested_=nullptr;}
 }

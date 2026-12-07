@@ -165,17 +165,20 @@ std::pair<float,float> Spring::at(double t) const {
     double c=std::cos(frequency*t), s=std::sin(frequency*t), e=std::exp(-decay*t);
     return {float(goal+e*(a*c+b*s)),float(e*((b*frequency-decay*a)*c-(a*frequency+decay*b)*s))};
 }
+HICON Renderer::loadShellIcon(const std::wstring& path) {
+    PIDLIST_ABSOLUTE pidl{};
+    HICON icon{};
+    if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))) {
+        icon=originalShellIcon(reinterpret_cast<LPCWSTR>(pidl),SHGFI_PIDL);
+        CoTaskMemFree(pidl);
+    }
+    return icon;
+}
 void Renderer::shellIcon(const std::wstring& path,D2D1_RECT_F bounds) {
     if(shellIcons_.size()>=96 && !shellIcons_.contains(path)) shellIcons_.clear();
     auto [it,inserted]=shellIcons_.try_emplace(path);
     if(inserted) {
-        PIDLIST_ABSOLUTE pidl{};
-        HICON icon{};
-        if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))) {
-            icon=originalShellIcon(reinterpret_cast<LPCWSTR>(pidl),SHGFI_PIDL);
-            CoTaskMemFree(pidl);
-        }
-        it->second=iconBitmap(icon);
+        it->second=iconBitmap(loadShellIcon(path));
         if(!it->second) {shellIcons_.erase(it);return;}
     }
     if(it->second) dc->DrawBitmap(it->second.Get(),bounds,1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);

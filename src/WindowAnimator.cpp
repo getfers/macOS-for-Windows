@@ -8,8 +8,7 @@ WindowAnimator::Transition::~Transition() {
 }
 void WindowAnimator::start(HWND source,RECT from,RECT to,BYTE initialOpacity,BYTE finalOpacity,int ms) {
     MONITORINFO monitor{sizeof(monitor)};
-    if(!GetMonitorInfoW(MonitorFromWindow(source,MONITOR_DEFAULTTONEAREST),&monitor) ||
-       !(monitor.dwFlags&MONITORINFOF_PRIMARY)) return;
+    if(!GetMonitorInfoW(MonitorFromWindow(source,MONITOR_DEFAULTTONEAREST),&monitor)) return;
     auto window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|
         WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,L"STATIC",L"",WS_POPUP,
         from.left,from.top,from.right-from.left,from.bottom-from.top,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
@@ -123,6 +122,9 @@ bool WindowAnimator::ensureOverlay(RECT bounds) {
     excludeFromCapture(animation_);
     check(gpu_.comp->CreateTargetForHwnd(animation_,TRUE,&screenTarget_));
     screen_=gpu_.surface(bounds.right-bounds.left,bounds.bottom-bounds.top);
+    screenOpacity_.Reset();
+    check(gpu_.comp->CreateEffectGroup(&screenOpacity_));
+    check(screen_.visual->SetEffect(screenOpacity_.Get()));
     check(screenTarget_->SetRoot(screen_.visual.Get()));
     screenBounds_=bounds;
     return true;
@@ -241,9 +243,17 @@ void WindowAnimator::drawFunnel(double now) {
                 std::lerp(top,bottom,v)-a.monitor.top};
     };
     auto size=a.bitmap->GetSize();
+    check(screenOpacity_->SetOpacity(1.f-.35f*t));
     gpu_.paint(screen_,a.monitor.right-a.monitor.left,a.monitor.bottom-a.monitor.top,96,[&]{
+        // Renderer::paint clears the entire animation surface to transparent.
+        // Extend interior strips into their neighbours without sampling past
+        // the snapshot. Group opacity is applied after compositing the strips.
+        const float totalHeight=row(1).y-row(0).y;
+        const float overlap=std::min(.24f/bands,.25f/std::max(totalHeight,1.f));
         for(int i=0;i<bands;++i) {
-            const auto upper=row(i/float(bands)),lower=row((i+1)/float(bands));
+            const float top=std::max(0.f,i/float(bands)-overlap);
+            const float bottom=std::min(1.f,(i+1)/float(bands)+overlap);
+            const auto upper=row(top),lower=row(bottom);
             const float topW=upper.right-upper.left,bottomW=lower.right-lower.left;
             const float ratio=topW/std::max(1.f,bottomW);
             const D2D1_MATRIX_4X4_F map{
@@ -252,8 +262,8 @@ void WindowAnimator::drawFunnel(double now) {
                 0,0,1,0,
                 upper.left,upper.y,0,1};
             const auto dest=D2D1::RectF(0,0,1,1);
-            const auto src=D2D1::RectF(0,size.height*i/bands,size.width,size.height*(i+1)/bands);
-            gpu_.dc->DrawBitmap(a.bitmap.Get(),&dest,1.f-.35f*t,D2D1_INTERPOLATION_MODE_LINEAR,&src,&map);
+            const auto src=D2D1::RectF(0,size.height*top,size.width,size.height*bottom);
+            gpu_.dc->DrawBitmap(a.bitmap.Get(),&dest,1.f,D2D1_INTERPOLATION_MODE_LINEAR,&src,&map);
         }
     });
     gpu_.commit();

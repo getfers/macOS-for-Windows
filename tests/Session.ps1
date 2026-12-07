@@ -50,7 +50,12 @@ public static class ShellSnapshot {
         while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
             int owner; GetWindowThreadProcessId(h,out owner);
             if(owner==pid && IsWindowVisible(h)) {
-                if(PostMessageW(h,0x0202,UIntPtr.Zero,new IntPtr((22<<16)|25))) return;
+                Rect bounds;
+                if(GetWindowRect(h,out bounds) && SetCursorPos(bounds.L+25,bounds.T+22)) {
+                    mouse_event(2,0,0,0,UIntPtr.Zero);
+                    mouse_event(4,0,0,0,UIntPtr.Zero);
+                    return;
+                }
             }
         }
         throw new Exception("No visible Dock launcher");
@@ -91,6 +96,35 @@ public static class ShellSnapshot {
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr hwnd,out Rect bounds);
     [DllImport("user32")] static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr hwnd,uint flags);
+    [StructLayout(LayoutKind.Sequential)] public struct Point {public int X,Y;}
+    [DllImport("user32")] public static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+    [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    public static Point Cursor() {Point p;GetCursorPos(out p);return p;}
+    public static bool MoveCursor(bool primary) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            bool found=false;
+            EnumDisplayMonitors(IntPtr.Zero,IntPtr.Zero,delegate(IntPtr m,IntPtr dc,IntPtr r,IntPtr data) {
+                var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
+                if(!GetMonitorInfoW(m,ref info) || ((info.Flags&1)!=0)!=primary) return true;
+                found=SetCursorPos((info.Bounds.L+info.Bounds.R)/2,(info.Bounds.T+info.Bounds.B)/2);
+                return false;
+            },IntPtr.Zero);
+            return found;
+        } finally {SetThreadDpiAwarenessContext(old);}
+    }
+    public static bool ActiveDockOnPrimary(bool primary) {
+        var dock=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"macOS-for-Windows.Overlay","Панель приложений");
+        var island=FindWindowExW(IntPtr.Zero,IntPtr.Zero,"macOS-for-Windows.Overlay","Динамический остров");
+        var monitor=MonitorFromWindow(dock,0);
+        var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
+        Rect bounds;
+        return monitor!=IntPtr.Zero && monitor==MonitorFromWindow(island,0) &&
+               GetMonitorInfoW(monitor,ref info) && ((info.Flags&1)!=0)==primary &&
+               GetWindowRect(dock,out bounds) && Math.Abs((bounds.L+bounds.R)-(info.Bounds.L+info.Bounds.R))<=2;
+    }
     [DllImport("gdi32")] static extern IntPtr CreateRectRgn(int x,int y,int r,int b);
     [DllImport("gdi32")] static extern int GetRgnBox(IntPtr region,out Rect bounds);
     [DllImport("gdi32")] static extern bool PtInRegion(IntPtr region,int x,int y);
@@ -186,7 +220,10 @@ $beforeState = [ShellSnapshot]::TaskbarState()
 if (!$beforeDisplays.Count -or !$beforeBars.Count) { throw 'An interactive Explorer desktop is required.' }
 $beforeDisplays
 $beforeBars
+$cursorBefore=[ShellSnapshot]::Cursor()
+try {
 foreach ($mode in 'graceful','forced') {
+    if(![ShellSnapshot]::MoveCursor($true)) {throw 'Failed to place the cursor on the primary display.'}
     $ui = Start-Process -FilePath $binary -PassThru -WindowStyle Hidden
     try {
         Wait-Until {
@@ -235,7 +272,25 @@ foreach ($mode in 'graceful','forced') {
         if (![ShellSnapshot]::LauncherAboveDock([ShellSnapshot]::Launcher())) {
             throw 'Launcher gap or rounded clipping differs from the intended geometry.'
         }
-        [ShellSnapshot]::CloseLauncher([ShellSnapshot]::Launcher())
+        Wait-Until { [ShellSnapshot]::GetForegroundWindow() -eq [ShellSnapshot]::Launcher() } 'Launcher did not gain keyboard focus.'
+        if([ShellSnapshot]::MoveCursor($false)) {
+            Start-Sleep -Milliseconds 450
+            if(![ShellSnapshot]::ActiveDockOnPrimary($true)) {throw 'Dock moved while the launcher was open.'}
+            [ShellSnapshot]::CloseLauncher([ShellSnapshot]::Launcher())
+            Wait-Until {
+                [ShellSnapshot]::ActiveDockOnPrimary($false) -and
+                (@([ShellSnapshot]::Displays()) -match 'bounds=([^ ]+) work=\1 .*primary=0$') -and
+                (@([ShellSnapshot]::Bars()) -match '^Shell_SecondaryTrayWnd .* False$') -and
+                (@([ShellSnapshot]::Bars()) -match '^Shell_TrayWnd .* True$')
+            } 'Dock, Island and shell work area did not transfer to the second display.'
+            if(@(Compare-Object @($beforeDisplays -match 'primary=1$') @([ShellSnapshot]::Displays() -match 'primary=1$')).Count) {
+                throw 'Primary work area was not restored after moving to the secondary display.'
+            }
+            [void][ShellSnapshot]::MoveCursor($true)
+            Wait-Until { [ShellSnapshot]::ActiveDockOnPrimary($true) } 'Dock did not transfer back to the primary display.'
+        } else {
+            [ShellSnapshot]::CloseLauncher([ShellSnapshot]::Launcher())
+        }
         Wait-Until { [ShellSnapshot]::Launcher() -eq [IntPtr]::Zero } 'Escape did not dismiss the launcher.'
         [ShellSnapshot]::PressWin(0x5b)
         Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Win did not open the launcher.'
@@ -265,7 +320,15 @@ foreach ($mode in 'graceful','forced') {
         }
         '{0} mode, {1:N1} MiB summed working set, {2:N2}% of one CPU during {3:N1}s' -f $mode,($ws/1MB),(100*$totalCpu/$interval.Elapsed.TotalMilliseconds),$interval.Elapsed.TotalSeconds
         'Combined private working set: {0:N1} MiB' -f ($privateWs/1MB)
-        if ($mode -eq 'forced') { $ui.Kill() }
+        if ($mode -eq 'forced') {
+            if([ShellSnapshot]::MoveCursor($false)) {
+                Wait-Until {
+                    [ShellSnapshot]::ActiveDockOnPrimary($false) -and
+                    (@([ShellSnapshot]::Displays()) -match 'bounds=([^ ]+) work=\1 .*primary=0$')
+                } 'Secondary monitor was not active before forced exit.'
+            }
+            $ui.Kill()
+        }
         else {
             $quit = Start-Process -FilePath $binary -ArgumentList '--quit' -WindowStyle Hidden -PassThru
             if (!$quit.WaitForExit(20000)) {throw 'The --quit command timed out.'}
@@ -287,4 +350,7 @@ foreach ($mode in 'graceful','forced') {
             if (!$ui.HasExited) { $ui.Kill(); $null = $ui.WaitForExit(10000) }
         }
     }
+}
+} finally {
+    [void][ShellSnapshot]::SetCursorPos($cursorBefore.X,$cursorBefore.Y)
 }

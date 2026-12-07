@@ -45,7 +45,9 @@ class Overlay {
     std::wstring status_;
     HWND foreground_{};
     bool dragging_{};
+    bool bellHover_{}, unread_{};
     TrayOverflow overflow_;
+    std::map<size_t,ComPtr<ID2D1Bitmap1>> trayImages_;
     size_t trayPage_{};
     std::optional<size_t> trayIndex(float x,float y) const;
     struct MixerRow { std::wstring name; ComPtr<ISimpleAudioVolume> control; int percent; };
@@ -84,6 +86,7 @@ public:
     void updateApps(const std::vector<Entry>&);
     void updateMedia(const NowPlaying&);
     void clock();
+    void refreshNotifications() {if(isDock()) {unread_=overflow_.unread();dockStatus();}}
     bool islandFrame(double now);
     void visibility(HWND foreground);
     std::optional<RECT> iconBounds(HWND source) const;
@@ -92,6 +95,8 @@ public:
     bool notificationPanel() const { return notifications(); }
     bool trayPanel() const { return kind_==OverlayKind::tray; }
     bool isDock() const { return kind_==OverlayKind::dock; }
+    bool blocksMonitorSwitch() const {return popup() && IsWindowVisible(hwnd_);}
+    void fadeIn();
     HWND window() const { return hwnd_; }
     void showVolume();
     void showNotifications();

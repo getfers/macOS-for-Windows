@@ -1,9 +1,22 @@
 #pragma once
 #include "MonitorManager.h"
 #include "Glass.h"
+#include <thread>
+#include <mutex>
 
 class Launcher {
-    struct AppItem { std::wstring name, path; };
+    struct AppItem {
+        std::wstring name,path,searchName;
+        ComPtr<ID2D1Bitmap1> bitmap;
+    };
+    struct Load {
+        std::mutex lock;
+        std::optional<std::vector<AppItem>> ready;
+        std::vector<std::pair<size_t,std::shared_ptr<void>>> icons;
+    };
+    std::shared_ptr<Load> load_;
+    std::jthread worker_;
+    bool loaded_{};
     HWND window_{}, host_{}, previousForeground_{};
     Renderer& renderer_;
     Glass& glass_;
@@ -19,12 +32,12 @@ class Launcher {
     size_t page_{};
     float width_{}, height_{};
     int columns_{}, rows_{};
-    static constexpr float gridTop_=77, rowHeight_=82, gridInset_=26;
+    static constexpr float gridTop_=62, rowHeight_=92, gridInset_=25;
     bool closing_{},moving_{};
     double started_{};
     float opacity_{},from_{},to_{};
     ComPtr<IDCompositionEffectGroup> effect_;
-    void enumerate();
+    static std::vector<AppItem> enumerate(std::stop_token);
     void draw();
     void fade(float from,float to);
     void close();
@@ -36,6 +49,7 @@ public:
     ~Launcher();
     void toggle(const Monitor&,int dockTop);
     void hide();
+    void prepare();
     void backdrop();
     bool visible() const {return IsWindowVisible(window_)!=FALSE;}
     bool frame(double now);

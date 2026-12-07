@@ -134,11 +134,20 @@ class App {
     }
     void screens(bool force=false) {
         auto screens=monitors();
-        std::erase_if(screens,[](const Monitor& m){return !m.primary;});
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        auto selected=MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY);
+        const bool panelOpen=(launcher_ && launcher_->visible()) || std::any_of(overlays_.begin(),overlays_.end(),
+            [](const auto& o){return !o->isDock() && o->blocksMonitorSwitch();});
+        if((panelOpen || menu_) && !layout_.empty() &&
+           std::any_of(screens.begin(),screens.end(),[&](const auto& m){return m.handle==layout_.front().handle;}))
+            selected=layout_.front().handle;
+        std::erase_if(screens,[&](const Monitor& m){return m.handle!=selected;});
         bool same=screens.size()==layout_.size() && std::equal(screens.begin(),screens.end(),layout_.begin(),[](auto& a,auto& b){
             return a.device==b.device && EqualRect(&a.bounds,&b.bounds) && a.dpi==b.dpi && a.primary==b.primary;
         });
         if (same && !force) return;
+        const bool changedMonitor=!layout_.empty() && layout_.front().handle!=selected;
         if(launcher_) launcher_->hide();
         animator_=std::make_unique<WindowAnimator>(h_,*gpu_);
         overlays_.clear();layout_=std::move(screens);
@@ -156,10 +165,13 @@ class App {
             overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::tray,actions));
         }
         auto fg=GetForegroundWindow();
-        for (auto& o : overlays_) o->visibility(fg);
+        for (auto& o : overlays_) {
+            o->visibility(fg);
+            if(changedMonitor) {o->backdrop();o->fadeIn();}
+        }
         updateWeather();
         gpu_->releaseScratch();
-        guard_.refresh();
+        guard_.select(selected);
     }
     void windows() {
         entries_=tracker_.collect(config_.pins);
@@ -169,7 +181,7 @@ class App {
     }
     void clock() {
         KillTimer(h_,1);
-        for (auto& o : overlays_) o->clock();
+        for (auto& o : overlays_) {o->clock();o->refreshNotifications();}
         SYSTEMTIME t{};GetLocalTime(&t);
         SetTimer(h_,1,60000-(t.wSecond*1000+t.wMilliseconds),nullptr);
     }
@@ -288,6 +300,7 @@ class App {
                 windows();screens(true);refreshWeather();
             }
             return 0;
+        case msgLauncherReady:if(launcher_) launcher_->prepare();return 0;
         case msgDockToggle:toggleWindow(reinterpret_cast<HWND>(l));return 0;
         case msgSnapshot:
         case msgRequestFrame:if(frames_) frames_->request();return 0;
@@ -317,6 +330,11 @@ class App {
         case WM_TIMER:
             if(w==1) clock();
             if(w==7) refreshWeather();
+            if(w==9 && !menu_) {
+                POINT cursor{};GetCursorPos(&cursor);
+                if(layout_.empty() || MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY)!=layout_.front().handle)
+                    screens();
+            }
             if(w==8 && glass_ && ((launcher_ && launcher_->visible()) ||
                 std::any_of(overlays_.begin(),overlays_.end(),[](const auto& o){return IsWindowVisible(o->window());}))) {
                 glass_->poll();
@@ -375,10 +393,11 @@ public:
         tracker_.start(h_);
         windows();screens(true);tray();clock();
         SetTimer(h_,8,32,nullptr);
+        SetTimer(h_,9,150,nullptr);
         SetTimer(h_,7,15*60*1000,nullptr);
         refreshWeather();
         power_=RegisterPowerSettingNotification(h_,&GUID_BATTERY_PERCENTAGE_REMAINING,DEVICE_NOTIFY_WINDOW_HANDLE);
-        guard_.start(singleton); restoreEvent=guard_.stopSignal();
+        guard_.start(singleton,layout_.empty()?nullptr:layout_.front().handle); restoreEvent=guard_.stopSignal();
         startHook_=SetWindowsHookExW(WH_KEYBOARD_LL,startKey,GetModuleHandleW(nullptr),0);
         require(startHook_!=nullptr);
         require(RegisterWaitForSingleObject(&guardWait_,guard_.process(),[](PVOID p,BOOLEAN){

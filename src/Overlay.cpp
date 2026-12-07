@@ -7,6 +7,10 @@
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
 namespace {
+void glassControl(Renderer& gpu,D2D1_RECT_F bounds,float radius) {
+    gpu.rounded(bounds,radius,D2D1::ColorF(1,1,1,.10f));
+    gpu.rounded(bounds,radius,D2D1::ColorF(1,1,1,.25f),true);
+}
 constexpr float pitch=50,pad=9,dockH=54,side=38,iconTop=6;
 constexpr float compactW=182,compactH=32,openW=338,openH=128;
 
@@ -38,7 +42,6 @@ Overlay::Overlay(Renderer& gpu,Glass& glass,Monitor m,OverlayKind kind,Actions a
         check(target_->SetRoot(root_.Get()));
         excludeFromCapture(hwnd_);
         if(popup()) {
-            if(trayPanel()) overflow_.refresh();
             widthDip_=318;
             heightDip_=volume()?194.f:166.f;
             position();region();card();
@@ -89,6 +92,18 @@ void Overlay::region() {
     }
 }
 float Overlay::glassRadius() const {return isDock()?dockH/2:island()?compactH/2:20.f;}
+void Overlay::fadeIn() {
+    if(popup() || !IsWindowVisible(hwnd_)) return;
+    ComPtr<IDCompositionEffectGroup> group;
+    ComPtr<IDCompositionAnimation> alpha;
+    check(gpu_.comp->CreateEffectGroup(&group));
+    check(gpu_.comp->CreateAnimation(&alpha));
+    check(alpha->AddCubic(0,0,9,0,0));
+    check(alpha->End(1./9,1));
+    check(group->SetOpacity(alpha.Get()));
+    check(root_->SetEffect(group.Get()));
+    gpu_.commit();
+}
 void Overlay::backdrop() {
     if(IsWindowVisible(hwnd_)) glass_.render(pane_,hwnd_,root_.Get(),float(px(glassRadius(),monitor_.dpi)));
 }
@@ -239,7 +254,7 @@ void Overlay::readMixer() {
     }
 }
 void Overlay::moveSlider(float x) {
-    int value=std::clamp(int(std::lround((x-19)*100/(widthDip_-38))),0,100);
+    int value=std::clamp(int(std::lround((x-24)*100/(widthDip_-48))),0,100);
     if(slider_==-1) actions_.setVolume(value);
     else if(slider_>=0 && size_t(slider_)<mixer_.size()) {
         auto& row=mixer_[slider_];
@@ -249,6 +264,7 @@ void Overlay::moveSlider(float x) {
 void Overlay::showTray() {
     if(IsWindowVisible(hwnd_)) {ShowWindow(hwnd_,SW_HIDE);return;}
     overflow_.refresh();trayPage_=0;
+    trayImages_.clear();
     heightDip_=overflow_.rows().empty()?134.f:104.f+56.f*std::min<size_t>(2,(overflow_.rows().size()+4)/5);
     position();region();card();
     ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
@@ -265,23 +281,25 @@ void Overlay::card() {
         auto ink=color(.94f,.97f,1),accent=color(.46f,.83f,.95f);
         if(volume()) {
             auto slider=[&](float y,int percent) {
-                gpu_.rounded(rect(19,y-2,widthDip_-19,y+2),2,color(1,1,1,.21f));
-                float thumb=19+(widthDip_-38)*std::clamp(percent,0,100)/100.f;
-                gpu_.rounded(rect(19,y-2,thumb,y+2),2,accent);
+                glassControl(gpu_,rect(24,y-3,widthDip_-24,y+3),3);
+                float thumb=24+(widthDip_-48)*std::clamp(percent,0,100)/100.f;
+                gpu_.rounded(rect(24,y-2,thumb,y+2),2,accent);
                 gpu_.rounded(rect(thumb-5,y-5,thumb+5,y+5),5,ink);
             };
             gpu_.text(L"Микшер звука",rect(18,11,widthDip_-18,37),19,ink,true);
             gpu_.text(media_.volume<0?L"Общая громкость":L"Общая громкость   "+std::to_wstring(media_.volume)+L"%",rect(19,43,widthDip_-16,67),13,ink);
             slider(78,media_.volume);
-            gpu_.rounded(rect(14,95,widthDip_-14,132),9,color(1,1,1,.08f));
+            glassControl(gpu_,rect(14,95,widthDip_-14,132),9);
             gpu_.text(output_.empty()?L"Настройки вывода":output_,rect(22,95,widthDip_-30,132),13,ink);
             gpu_.text(L"Приложения",rect(19,137,widthDip_-18,163),14,ink,true);
             if(mixer_.empty()) gpu_.text(L"Нет аудиосеансов",rect(19,162,widthDip_-18,187),13,ink);
             for(size_t n=0;n<4 && mixerStart_+n<mixer_.size();++n) {
                 const auto& row=mixer_[mixerStart_+n];
                 float y=164+44.f*n;
-                gpu_.text(row.name+L"   "+std::to_wstring(row.percent)+L"%",rect(19,y,widthDip_-19,y+21),13,ink);
-                slider(y+30,row.percent);
+                glassControl(gpu_,rect(14,y,widthDip_-14,y+40),9);
+                gpu_.text(row.name,rect(24,y+1,widthDip_-64,y+20),12,ink);
+                gpu_.text(std::to_wstring(row.percent)+L"%",rect(widthDip_-61,y+1,widthDip_-24,y+20),11,ink,false,true);
+                slider(y+29,row.percent);
             }
         } else if(notifications()) {
             gpu_.text(L"Уведомления",rect(18,10,widthDip_-18,40),19,ink,true);
@@ -295,7 +313,13 @@ void Overlay::card() {
             for(size_t i=0;i<10 && trayPage_*10+i<items.size();++i) {
                 const auto& item=items[trayPage_*10+i];
                 float x=14.f+58.f*(i%5),y=46.f+56.f*(i/5);
-                if(!item.executable.empty()) gpu_.shellIcon(item.executable.wstring(),rect(x+15,y+1,x+43,y+29));
+                const auto icon=rect(x+15,y+1,x+43,y+29);
+                if(item.image) {
+                    auto [it,added]=trayImages_.try_emplace(trayPage_*10+i);
+                    if(added) it->second=gpu_.iconBitmap(CopyIcon(static_cast<HICON>(item.image.get())));
+                    if(it->second) gpu_.dc->DrawBitmap(it->second.Get(),icon);
+                    else if(!item.executable.empty()) gpu_.shellIcon(item.executable.wstring(),icon);
+                } else if(!item.executable.empty()) gpu_.shellIcon(item.executable.wstring(),icon);
                 auto name=item.name.size()>9?item.name.substr(0,8)+L"…":item.name;
                 gpu_.text(name,rect(x+1,y+29,x+57,y+51),10,ink,false,true);
             }
@@ -350,8 +374,11 @@ void Overlay::dockStatus() {
         gpu_.text(label,rect(43,0,82,dockH),13,ink,true);
         gpu_.text(L"\uE767",rect(87,0,110,dockH),16,ink,false,false,true);
         gpu_.text(temperature_?std::to_wstring(*temperature_)+L"°":L"—°",rect(130,0,157,dockH),12,ink);
-        gpu_.text(time_,rect(173,8,237,26),13,ink,true);
-        gpu_.text(date_,rect(173,26,247,44),11,ink);
+        if(bellHover_) glassControl(gpu_,rect(157,12,181,42),9);
+        gpu_.text(L"\uE7ED",rect(157,0,181,dockH),16,ink,false,true,true);
+        if(unread_) gpu_.rounded(rect(174,16,179,21),2.5f,color(.51f,.88f,1));
+        gpu_.text(time_,rect(187,8,237,26),13,ink,true);
+        gpu_.text(date_,rect(187,26,247,44),11,ink);
     });
     check(content_.visual->SetOffsetX(float(px(widthDip_-251,monitor_.dpi))));
     attach(content_);
@@ -443,7 +470,7 @@ void Overlay::islandContent() {
             const wchar_t* labels[]={L"◀◀",media_.playing?L"Ⅱ":L"▶",L"▶▶",L"−",L"+"};
             const float xs[]={17,62,107,194,279};
             for (int i=0;i<5;++i) {
-                gpu_.rounded(rect(xs[i],79,xs[i]+40,112),10,color(.13f,.13f,.15f));
+                glassControl(gpu_,rect(xs[i],79,xs[i]+40,112),10);
                 gpu_.text(labels[i],rect(xs[i]+(i==0||i==2?7:13),79,xs[i]+40,112),i==0||i==2?12.f:17.f,
                           i<3&&!media_.session?muted:white);
             }
@@ -598,11 +625,19 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
             TrackMouseEvent(&track);inside_=true;
             if(island()) {KillTimer(hwnd_,6);expandIsland(true);}
         }
-        if(isDock()) hover(x);
+        if(isDock()) {
+            const auto control=x-(widthDip_-251);
+            const bool bell=control>=155 && control<184;
+            if(bellHover_!=bell) {bellHover_=bell;dockStatus();}
+            hover(x);
+        }
         return 0;
     case WM_MOUSELEAVE:
         inside_=false;
-        if(isDock()) hover(-10000);
+        if(isDock()) {
+            if(bellHover_) {bellHover_=false;dockStatus();}
+            hover(-10000);
+        }
         if(island() && !islandPinned_) SetTimer(hwnd_,6,350,nullptr);
         return 0;
     case WM_TIMER:

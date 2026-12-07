@@ -25,7 +25,6 @@ class Renderer {
     std::map<std::wstring,ComPtr<ID2D1Bitmap1>> shellIcons_;
     std::map<std::tuple<int,bool,bool,bool>,ComPtr<IDWriteTextFormat>> fonts_;
     ComPtr<ID2D1Bitmap1> bitmap(IWICBitmapSource*, UINT limit);
-    ComPtr<ID2D1Bitmap1> iconBitmap(HICON);
 public:
     ComPtr<IDCompositionDevice> comp;
     ComPtr<ID2D1DeviceContext> dc;
@@ -38,6 +37,8 @@ public:
     void text(const std::wstring&,D2D1_RECT_F,float size,D2D1_COLOR_F,bool bold=false,bool centered=false,bool symbol=false);
     void rounded(D2D1_RECT_F,float radius,D2D1_COLOR_F,bool stroke=false);
     void icon(const Entry&,D2D1_RECT_F);
+    static HICON loadShellIcon(const std::wstring&);
+    ComPtr<ID2D1Bitmap1> iconBitmap(HICON);
     void shellIcon(const std::wstring&,D2D1_RECT_F);
     void prune(const std::vector<Entry>&);
     ComPtr<ID2D1Bitmap1> artwork(const std::vector<BYTE>&);

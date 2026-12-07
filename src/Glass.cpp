@@ -43,16 +43,16 @@ float4 lens(float4 pixel : SV_Position) : SV_Target {
     float d=length(outside)+min(max(q.x,q.y),0)-radius;
     float2 normal=sign(centered)*(length(outside)>.001?normalize(outside):(q.x>q.y?float2(1,0):float2(0,1)));
     float edge=saturate(1+d/16.);
-    float slope=edge*.91;
+    // Native mapping of the Glisse controls: unit zoom and frost, half
+    // optical depth, negative bend, and a single RGB sample (zero dispersion).
+    const float bend=-1.0, zoom=1.0, frostAmount=1.0, depth=.5;
+    float slope=edge*.72;
     float3 refracted=refract(float3(0,0,-1),float3(normal*slope,sqrt(1-slope*slope)),1./1.48);
-    float2 p=pixel.xy+origin;
-    float2 ray=p+refracted.xy*(32./max(.2,-refracted.z));
-    float2 chroma=normal*(1.5*edge);
-    float3 sharp=float3(desktop.SampleLevel(linearClamp,uv(ray+chroma),0).r,
-                        desktop.SampleLevel(linearClamp,uv(ray),0).g,
-                        desktop.SampleLevel(linearClamp,uv(ray-chroma),0).b);
-    float3 frost=soft(horizontal,p,float2(0,1),false);
-    float3 color=lerp(lerp(frost,sharp,smoothstep(0,1,edge)),1,.06);
+    float2 p=centered/zoom+size*.5+origin;
+    float2 ray=p+bend*refracted.xy*(32.*depth/max(.2,-refracted.z));
+    float3 frost=soft(horizontal,ray,float2(0,1),false);
+    float3 sharp=desktop.SampleLevel(linearClamp,uv(ray),0).rgb;
+    float3 color=lerp(lerp(sharp,frost,frostAmount),1,.06);
     return float4(color,1);
 }
 )hlsl";

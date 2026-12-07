@@ -72,7 +72,6 @@ std::vector<Entry> WindowTracker::collect(const std::vector<fs::path>& pins) {
         RECT bounds{};
         MONITORINFO monitor{sizeof(monitor)};
         if(!IsIconic(h) && GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONULL),&monitor) &&
-           (monitor.dwFlags&MONITORINFOF_PRIMARY) &&
            SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&bounds,sizeof(bounds))) &&
            EqualRect(&bounds,&monitor.rcMonitor)==FALSE && IntersectRect(&bounds,&bounds,&monitor.rcMonitor))
             visibleBounds_[h]=bounds;

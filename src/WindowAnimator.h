@@ -23,6 +23,7 @@ class WindowAnimator {
     Renderer& gpu_;
     HWND animation_{};
     ComPtr<IDCompositionTarget> screenTarget_;
+    ComPtr<IDCompositionEffectGroup> screenOpacity_;
     Layer screen_;
     RECT screenBounds_{};
     std::shared_ptr<Capture> pending_, worker_;
