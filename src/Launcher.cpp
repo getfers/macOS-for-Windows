@@ -3,7 +3,7 @@
 #include "FrameClock.h"
 #include <shobjidl.h>
 #include <propkey.h>
-#include <set>
+
 
 namespace {
 auto rect(float l,float t,float r,float b) {return D2D1::RectF(l,t,r,b);}
@@ -80,7 +80,11 @@ Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host)
             const auto end=std::min(start+12,preview.size());
             for(size_t i=start;i<end && !stop.stop_requested();++i) {
                 const auto index=preview[i];
-                if(auto icon=Renderer::loadShellIcon(items[index].path))
+                const auto& item=items[index];
+                auto icon=Renderer::loadShellIcon(item.path);
+                if(!icon && !item.shortcut.empty()) icon=Renderer::loadShellIcon(item.shortcut);
+                if(!icon && !item.appId.empty()) icon=Renderer::loadShellIcon(L"shell:AppsFolder\\"+item.appId);
+                if(icon)
                     batch.emplace_back(index,std::shared_ptr<void>(icon,[](void* h){DestroyIcon(static_cast<HICON>(h));}));
             }
             if(batch.empty()) continue;
@@ -99,7 +103,7 @@ std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
     ComPtr<IEnumShellItems> apps;
     if(SUCCEEDED(SHCreateItemInKnownFolder(FOLDERID_AppsFolder,0,nullptr,IID_PPV_ARGS(&folder))))
         folder->BindToHandler(nullptr,BHID_EnumItems,IID_PPV_ARGS(&apps));
-    std::set<std::wstring> known;
+    std::map<std::wstring,size_t> known;
     auto add=[&](const std::wstring& name,const std::wstring& path,IShellItem* item) {
         auto key=fold(path);
         std::wstring metadata=name+L" "+path;
@@ -111,8 +115,15 @@ std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
             key=L"appid:"+fold(id);
             metadata+=L" "+std::wstring(id);
         }
+        std::wstring appId=id?id:L"";
         CoTaskMemFree(id);
-        if(!known.insert(key).second) return;
+        const bool shortcut=samePath(fs::path(path).extension(),L".lnk") || samePath(fs::path(path).extension(),L".url");
+        auto [seen,added]=known.try_emplace(key,items.size());
+        if(!added) {
+            auto& previous=items[seen->second];
+            if(shortcut && previous.shortcut.empty()) previous.shortcut=path;
+            return;
+        }
         PROPVARIANT categories{};
         if(details && SUCCEEDED(details->GetProperty(PKEY_Category,&categories))) {
             if(categories.vt==(VT_VECTOR|VT_LPWSTR)) {
@@ -121,7 +132,7 @@ std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
             } else if(categories.vt==VT_LPWSTR && categories.pwszVal) metadata+=L" "+std::wstring(categories.pwszVal);
         }
         PropVariantClear(&categories);
-        items.push_back({name,path,fold(name),classify(std::move(metadata)),{}});
+        items.push_back({name,path,fold(name),std::move(appId),shortcut?path:L"",classify(std::move(metadata)),{}});
     };
     for (ComPtr<IShellItem> item;!stop.stop_requested() && apps && apps->Next(1,item.ReleaseAndGetAddressOf(),nullptr)==S_OK;) {
         PWSTR name{},path{};
@@ -180,7 +191,7 @@ void Launcher::prepare() {
     }
     if(visible() && redraw) draw();
 }
-void Launcher::toggle(const Monitor& monitor,int dockTop) {
+void Launcher::toggle(const Monitor& monitor) {
     if (window_ && IsWindowVisible(window_) && !closing_) {close();return;}
     if(GetForegroundWindow()!=window_) previousForeground_=GetForegroundWindow();
     if (!window_) {
@@ -198,32 +209,32 @@ void Launcher::toggle(const Monitor& monitor,int dockTop) {
         check(target_->SetRoot(root_.Get()));
     }
     closing_=false;
-    query_.clear();category_.reset();page_=0;
-    place(monitor,dockTop);
+    query_.clear();launchError_.clear();category_.reset();page_=0;searchActive_=false;
+    place(monitor);
     draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
     ShowWindow(window_,SW_SHOW);
-    focusSearch();
+    focusWindow();
 }
-void Launcher::place(const Monitor& monitor,int dockTop) {
-    monitor_=monitor;
+void Launcher::place(const Monitor& monitor) {
     const auto& b=monitor.bounds;
-    const int bottom=dockTop-14;
+    const int w=b.right-b.left,h=b.bottom-b.top;
     layoutDpi_=monitor.dpi;
-    width_=std::min(680.f,(b.right-b.left)*96.f/layoutDpi_-24);
-    height_=std::min(460.f,(bottom-b.top)*96.f/layoutDpi_-12);
+    width_=std::min(680.f,w*96.f/layoutDpi_);
+    height_=std::min(460.f,h*96.f/layoutDpi_);
     columns_=std::clamp(int((width_-2*gridInset_)/90),1,6);
-    int w=px(width_,layoutDpi_),h=px(height_,layoutDpi_);
-    require(SetWindowPos(window_,HWND_TOPMOST,b.left+(b.right-b.left-w)/2,bottom-h,w,h,SWP_NOACTIVATE));
-    glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
+    offsetX_=(w-px(width_,layoutDpi_))/2;
+    gridOffset_=(h*96.f/layoutDpi_-height_)/2;
+    require(SetWindowPos(window_,HWND_TOPMOST,b.left,b.top,w,h,SWP_NOACTIVATE));
+    glass_.render(pane_,window_,root_.Get(),0);
 }
-void Launcher::moveTo(const Monitor& monitor,int dockTop) {
+void Launcher::moveTo(const Monitor& monitor) {
     if(!visible()) return;
     const bool focused=GetForegroundWindow()==window_;
-    place(monitor,dockTop);
+    place(monitor);
     draw();
-    if(focused && !closing_) focusSearch();
+    if(focused && !closing_) focusWindow();
 }
-void Launcher::focusSearch() {
+void Launcher::focusWindow() {
     if(!SetForegroundWindow(window_) || GetForegroundWindow()!=window_) {
         const DWORD ourThread=GetCurrentThreadId();
         const DWORD foregroundThread=GetWindowThreadProcessId(GetForegroundWindow(),nullptr);
@@ -253,16 +264,22 @@ size_t Launcher::pageCount() const {
     return capacity?std::max(size_t(1),(total+capacity-1)/capacity):1;
 }
 D2D1_RECT_F Launcher::viewButton() const {
-    return rect(width_-195,29,width_-26,56);
+    return rect(width_-137,29,width_-10,56);
 }
 D2D1_RECT_F Launcher::searchField() const {
-    return rect(26,29,viewButton().left-10,56);
+    const float half=std::clamp(width_/2-147,30.f,190.f);
+    return rect(width_/2-half,29,width_/2+half,56);
 }
 D2D1_RECT_F Launcher::categoryCell(size_t slot) const {
     const auto columns=categoryColumns();
     const float step=(width_-2*gridInset_)/columns;
     const float x=gridInset_+float(slot%columns)*step,y=gridTop_+float(slot/columns)*120;
     return rect(x+7,y,x+step-7,y+93);
+}
+void Launcher::drawIcon(const AppItem& app,D2D1_RECT_F bounds) {
+    if(!app.bitmap && !fallbackIcon_)
+        fallbackIcon_=renderer_.iconBitmap(CopyIcon(LoadIconW(nullptr,IDI_APPLICATION)));
+    if(auto* bitmap=app.bitmap?app.bitmap.Get():fallbackIcon_.Get()) renderer_.dc->DrawBitmap(bitmap,bounds);
 }
 void Launcher::drawCategories() {
     const size_t capacity=categoryCapacity();
@@ -278,12 +295,10 @@ void Launcher::drawCategories() {
             if(slot==3 && group.size()>4) {
                 glassTile(renderer_,rect(x,y,x+cell,y+cell),8,.12f);
                 for(size_t mini=0;mini<4 && mini+3<group.size();++mini) {
-                    const auto& icon=items_[group[mini+3]].bitmap;
                     const float mx=x+4+float(mini%2)*15,my=y+4+float(mini/2)*15;
-                    if(icon) renderer_.dc->DrawBitmap(icon.Get(),rect(mx,my,mx+13,my+13));
+                    drawIcon(items_[group[mini+3]],rect(mx,my,mx+13,my+13));
                 }
-            } else if(const auto& icon=items_[group[slot]].bitmap)
-                renderer_.dc->DrawBitmap(icon.Get(),rect(x+2,y+2,x+cell-2,y+cell-2));
+            } else drawIcon(items_[group[slot]],rect(x+2,y+2,x+cell-2,y+cell-2));
         }
         renderer_.text(categoryNames[i],rect(bounds.left-4,bounds.bottom+1,bounds.right+4,bounds.bottom+23),
                        12,group.empty()?D2D1::ColorF(.82f,.86f,.93f):ink,true,true);
@@ -308,14 +323,24 @@ void Launcher::draw() {
            items_[i].searchName.find(term)!=std::wstring::npos) visible_.push_back(i);
     const auto capacity=appCapacity();
     page_=std::min(page_,pageCount()-1);
-    if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
-    panel_=renderer_.layer(px(width_,layoutDpi_),px(height_,layoutDpi_),layoutDpi_,[&]{
+    const SIZE size{px(width_,layoutDpi_),px(height_+gridOffset_,layoutDpi_)};
+    if(!panel_.visual || panelSize_.cx!=size.cx || panelSize_.cy!=size.cy) {
+        if(panel_.visual) check(root_->RemoveVisual(panel_.visual.Get()));
+        panel_=renderer_.surface(size.cx,size.cy);
+        panelSize_=size;
+        check(root_->AddVisual(panel_.visual.Get(),TRUE,nullptr));
+    }
+    renderer_.paint(panel_,size.cx,size.cy,layoutDpi_,[&]{
         const auto view=viewButton();
-        glassTile(renderer_,searchField(),13.5f);
-        renderer_.text(L"\uE721",rect(38,29,60,56),15,ink,false,false,true);
-        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(64,29,view.left-18,56),14,ink);
+        const auto search=searchField();
+        glassTile(renderer_,search,13.5f,searchActive_?.20f:.11f);
+        renderer_.text(L"\uE721",rect(search.left+12,29,search.left+34,56),15,ink,false,false,true);
+        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(search.left+38,29,search.right-10,56),14,ink);
         glassTile(renderer_,view,13.5f);
         renderer_.text(categoryView_?L"Вид: Категория":L"Вид: Список",view,12,ink,true,true);
+        D2D1::Matrix3x2F layout;
+        renderer_.dc->GetTransform(&layout);
+        renderer_.dc->SetTransform(D2D1::Matrix3x2F::Translation(0,gridOffset_)*layout);
         if(category_) {
             glassTile(renderer_,rect(26,64,100,83),9);
             renderer_.text(L"‹  Все",rect(26,64,100,83),12,ink,true,true);
@@ -325,14 +350,14 @@ void Launcher::draw() {
         if(showingCategories() && loaded_) drawCategories();
         else {
             const float cell=(width_-2*gridInset_)/columns_;
-            const float iconHalf=21.f*monitor_.dpi/layoutDpi_;
-            const float captionSize=12.f*monitor_.dpi/layoutDpi_;
+            const float iconHalf=21.f;
+            const float captionSize=12.f;
             for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
                 const auto& app=items_[visible_[page_*capacity+n]];
                 float left=gridInset_+float(n%columns_)*cell,top=appGridTop()+float(n/columns_)*appRowHeight();
                 float middle=left+cell/2;
                 const float iconTop=top+24-iconHalf;
-                if(app.bitmap) renderer_.dc->DrawBitmap(app.bitmap.Get(),rect(middle-iconHalf,iconTop,middle+iconHalf,iconTop+2*iconHalf));
+                drawIcon(app,rect(middle-iconHalf,iconTop,middle+iconHalf,iconTop+2*iconHalf));
                 auto cutoff=app.name.size()>18?app.name.rfind(L' ',17):std::wstring::npos;
                 if(cutoff!=std::wstring::npos) {
                     renderer_.text(app.name.substr(0,cutoff),rect(left+4,top+46,left+cell-4,top+60),captionSize,ink,false,true);
@@ -346,12 +371,15 @@ void Launcher::draw() {
             }
             if(visible_.empty()) renderer_.text(loaded_?L"Приложения не найдены":L"Загрузка приложений…",rect(25,92,width_-25,141),16,ink);
         }
+        if(!launchError_.empty()) renderer_.text(launchError_,rect(26,height_-28,width_-100,height_-4),13,ink);
         if(pageCount()>1) {
             auto pages=std::to_wstring(page_+1)+L" / "+std::to_wstring(pageCount());
             renderer_.text(pages,rect(width_-95,height_-29,width_-12,height_-4),13,ink);
         }
+        renderer_.dc->SetTransform(layout);
     });
-    check(root_->AddVisual(panel_.visual.Get(),TRUE,nullptr));
+    check(panel_.visual->SetOffsetX(float(offsetX_)));
+    check(panel_.visual->SetOffsetY((1-opacity_)*px(12,layoutDpi_)));
     renderer_.commit();
 }
 void Launcher::fade(float from,float to) {
@@ -365,14 +393,14 @@ bool Launcher::frame(double now) {
     double t=(now-started_)/.18;
     opacity_=std::lerp(from_,to_,float(springProgress(t)));
     check(effect_->SetOpacity(opacity_));
-    check(panel_.visual->SetOffsetY((1-opacity_)*px(12,monitor_.dpi)));
+    check(panel_.visual->SetOffsetY((1-opacity_)*px(12,layoutDpi_)));
     renderer_.commit();
     moving_=t<1;
     if(!moving_ && closing_) hide();
     return moving_;
 }
 void Launcher::backdrop() {
-    if(visible()) glass_.render(pane_,window_,root_.Get(),float(px(28,monitor_.dpi)));
+    if(visible()) glass_.render(pane_,window_,root_.Get(),0);
 }
 void Launcher::hide() {
     if (!window_) return;
@@ -381,6 +409,11 @@ void Launcher::hide() {
     ShowWindow(window_,SW_HIDE);
     if(returnFocus) SetForegroundWindow(previousForeground_);
     moving_=closing_=false;opacity_=0;
+    if(pane_.layer.visual) {
+        root_->SetContent(nullptr);
+        pane_={};
+        renderer_.comp->Commit();
+    }
 }
 void Launcher::close() {
     if(closing_) return;
@@ -388,14 +421,29 @@ void Launcher::close() {
 }
 void Launcher::launch(size_t index) {
     if(index>=visible_.size()) return;
-    PIDLIST_ABSOLUTE pidl{};
-    if(SUCCEEDED(SHParseDisplayName(items_[visible_[index]].path.c_str(),nullptr,&pidl,0,nullptr))) {
+    const auto& item=items_[visible_[index]];
+    auto execute=[&](const std::wstring& path) {
+        if(path.empty()) return false;
         SHELLEXECUTEINFOW cmd{sizeof(cmd)};
-        cmd.hwnd=window_;cmd.fMask=SEE_MASK_IDLIST;cmd.lpIDList=pidl;cmd.nShow=SW_SHOWNORMAL;
-        const auto opened=ShellExecuteExW(&cmd);
-        CoTaskMemFree(pidl);
-        if(opened) hide();
+        cmd.hwnd=window_;cmd.fMask=SEE_MASK_FLAG_NO_UI;cmd.nShow=SW_SHOWNORMAL;
+        PIDLIST_ABSOLUTE pidl{};
+        if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))) {
+            cmd.fMask|=SEE_MASK_IDLIST;cmd.lpIDList=pidl;
+            const auto opened=ShellExecuteExW(&cmd);
+            CoTaskMemFree(pidl);
+            if(opened) return true;
+        }
+        cmd.fMask=SEE_MASK_FLAG_NO_UI;cmd.lpIDList=nullptr;cmd.lpFile=path.c_str();
+        return ShellExecuteExW(&cmd)!=FALSE;
+    };
+    bool opened=execute(item.shortcut);
+    if(!opened && item.path!=item.shortcut) opened=execute(item.path);
+    if(!opened && !item.appId.empty()) {
+        const auto appPath=L"shell:AppsFolder\\"+item.appId;
+        if(appPath!=item.path) opened=execute(appPath);
     }
+    if(opened) hide();
+    else {launchError_=L"Не удалось открыть «"+item.name+L"»";draw();}
 }
 LRESULT CALLBACK Launcher::proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     auto self=reinterpret_cast<Launcher*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
@@ -410,35 +458,42 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
 }
 LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
     switch(msg) {
-    case WM_NCHITTEST:return glassHitTest(window_,l,28);
     case WM_ACTIVATE:if(LOWORD(w)==WA_INACTIVE && IsWindowVisible(window_)) close();return 0;
     case WM_DPICHANGED:PostMessageW(host_,msgDisplays,0,0);return 0;
     case WM_KEYDOWN:
         if(w==VK_ESCAPE) {if(category_) goBack();else close();}
-        if(w==VK_RETURN && !showingCategories()) launch(page_*appCapacity());
+        if(w==VK_RETURN && searchActive_ && !query_.empty()) launch(page_*appCapacity());
         if(w==VK_NEXT || w==VK_PRIOR) {if(w==VK_NEXT) ++page_;else if(page_) --page_;draw();}
         return 0;
     case WM_CHAR:
+        if(!searchActive_) return 0;
         if(w==8 && !query_.empty()) {
             auto last=query_.back();query_.pop_back();
             if(last>=0xdc00 && last<=0xdfff && !query_.empty()) query_.pop_back();
         } else if(w>=32 && w!=127 && query_.size()<100) query_.push_back(static_cast<wchar_t>(w));
         else return 0;
-        page_=0;draw();return 0;
+        page_=0;launchError_.clear();draw();return 0;
     case WM_MOUSEWHEEL:
         if(GET_WHEEL_DELTA_WPARAM(w)<0) ++page_;
         else if(page_) --page_;
         draw();return 0;
-    case WM_LBUTTONDOWN:
-        if(contains(searchField(),GET_X_LPARAM(l)*96.f/layoutDpi_,GET_Y_LPARAM(l)*96.f/layoutDpi_))
-            focusSearch();
+    case WM_LBUTTONDOWN: {
+        const bool clicked=contains(searchField(),(GET_X_LPARAM(l)-offsetX_)*96.f/layoutDpi_,
+                                    GET_Y_LPARAM(l)*96.f/layoutDpi_);
+        if(clicked) focusWindow();
+        if(searchActive_!=clicked) {searchActive_=clicked;draw();}
         return 0;
+    }
     case WM_LBUTTONUP:{
-        float x=GET_X_LPARAM(l)*96.f/layoutDpi_,y=GET_Y_LPARAM(l)*96.f/layoutDpi_;
+        float x=(GET_X_LPARAM(l)-offsetX_)*96.f/layoutDpi_,y=GET_Y_LPARAM(l)*96.f/layoutDpi_;
+        if(contains(searchField(),x,y)) return 0;
+        launchError_.clear();
         if(contains(viewButton(),x,y)) {
             categoryView_=!categoryView_;
-            category_.reset();page_=0;draw();
-        } else if(category_ && contains(rect(26,61,100,85),x,y)) {
+            category_.reset();page_=0;draw();return 0;
+        }
+        y-=gridOffset_;
+        if(category_ && contains(rect(26,61,100,85),x,y)) {
             goBack();
         } else if(showingCategories()) {
             const auto capacity=categoryCapacity();

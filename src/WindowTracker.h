@@ -6,10 +6,11 @@ struct Entry {
     std::wstring title;
     std::vector<HWND> windows;
     bool pinned{};
+    std::wstring appId;
 };
 class WindowTracker {
     std::vector<HWINEVENTHOOK> hooks_;
-    struct Known { fs::path file; std::wstring title; DWORD pid; };
+    struct Known { fs::path file; std::wstring title,appId; DWORD pid; };
     std::map<HWND,Known> known_;
     std::set<HWND> changed_;
     std::map<HWND,RECT> visibleBounds_;

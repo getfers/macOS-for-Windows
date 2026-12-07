@@ -1,4 +1,7 @@
 #include "WindowTracker.h"
+#include <appmodel.h>
+#include <propkey.h>
+#include <shobjidl.h>
 namespace {
 bool eligible(HWND h) {
     if (!IsWindowVisible(h) || h == GetShellWindow() || h == GetDesktopWindow()) return false;
@@ -10,6 +13,21 @@ bool eligible(HWND h) {
     wchar_t cls[80]{};
     GetClassNameW(h,cls,80);
     return wcscmp(cls,L"Progman") && wcscmp(cls,L"WorkerW") && !wcsstr(cls,L"TrayWnd") && GetWindowTextLengthW(h)>0;
+}
+std::wstring appIdentity(HWND h,DWORD pid) {
+    ComPtr<IPropertyStore> store;
+    if(SUCCEEDED(SHGetPropertyStoreForWindow(h,IID_PPV_ARGS(&store)))) {
+        PROPVARIANT value{};
+        store->GetValue(PKEY_AppUserModel_ID,&value);
+        std::wstring id=value.vt==VT_LPWSTR && value.pwszVal?value.pwszVal:L"";
+        PropVariantClear(&value);
+        if(!id.empty()) return id;
+    }
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));
+    wchar_t id[APPLICATION_USER_MODEL_ID_MAX_LENGTH]{};
+    UINT32 length=ARRAYSIZE(id);
+    if(process.value && GetApplicationUserModelId(process.value,&length,id)==ERROR_SUCCESS) return id;
+    return {};
 }
 fs::path application(HWND h) {
     DWORD pid{};
@@ -79,17 +97,23 @@ std::vector<Entry> WindowTracker::collect(const std::vector<fs::path>& pins) {
         DWORD pid{}; GetWindowThreadProcessId(h,&pid);
         auto [it,added]=known_.try_emplace(h);
         auto& row=it->second;
-        if (added || row.pid!=pid) {row.pid=pid;row.file=application(h);}
+        if (added || row.pid!=pid) {row.pid=pid;row.file=application(h);row.appId=appIdentity(h,pid);}
         wchar_t name[1024]{};
         GetWindowTextW(h,name,ARRAYSIZE(name));row.title=name;
     }
     changed_.clear();
     std::vector<Entry> list;
-    for (const auto& p : pins) list.push_back({p,p.stem().wstring(),{},true});
+    for (const auto& p : pins) list.push_back({p,p.stem().wstring(),{},true,{}});
     for (const auto& [h,row]:known_) {
-        auto i=std::find_if(list.begin(),list.end(),[&](auto& e){return !row.file.empty() && samePath(e.file,row.file);});
-        if (i==list.end()) list.push_back({row.file,row.title,{h},false});
-        else {if(i->windows.empty()) i->title=row.title;i->windows.push_back(h);}
+        const auto i=std::find_if(list.begin(),list.end(),[&](const auto& e){
+            if(!e.appId.empty() && !row.appId.empty()) return samePath(e.appId,row.appId);
+            return !row.file.empty() && samePath(e.file,row.file) && (e.pinned || (e.appId.empty() && row.appId.empty()));
+        });
+        if (i==list.end()) list.push_back({row.file,row.title,{h},false,row.appId});
+        else {
+            if(i->windows.empty()) {i->title=row.title;i->appId=row.appId;}
+            i->windows.push_back(h);
+        }
     }
     std::stable_sort(list.begin()+static_cast<ptrdiff_t>(pins.size()),list.end(),[](auto& a,auto& b) {
         return a.file == b.file ? a.title < b.title : a.file < b.file;

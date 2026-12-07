@@ -1,4 +1,4 @@
-﻿# Run in the interactive desktop session you want to test.
+# Run in the interactive desktop session you want to test.
 param([Parameter(Mandatory)][string]$Executable, [switch]$TestTrayOverflow)
 $ErrorActionPreference = 'Stop'
 $binary = (Resolve-Path -LiteralPath $Executable).Path
@@ -59,7 +59,7 @@ public static class ShellSnapshot {
             int owner; GetWindowThreadProcessId(h,out owner);
             if(owner==pid && IsWindowVisible(h)) {
                 Rect bounds;
-                if(GetWindowRect(h,out bounds) && SetCursorPos(bounds.L+25,bounds.T+22)) {
+                if(GetWindowRect(h,out bounds) && SetCursorPos(bounds.L+(int)(25*GetDpiForWindow(h)/96),bounds.B-(int)(28*GetDpiForWindow(h)/96))) {
                     mouse_event(2,0,0,0,UIntPtr.Zero);
                     mouse_event(4,0,0,0,UIntPtr.Zero);
                     return;
@@ -191,26 +191,50 @@ public static class ShellSnapshot {
         Rect box;
         return GetWindowRect(hwnd,out box)?box.R-box.L:0;
     }
-    public static bool LauncherAboveDock(IntPtr hwnd) {
+    public static bool FullScreenLauncher(IntPtr hwnd) {
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         var region=CreateRectRgn(0,0,0,0);
         try {
-            Rect launcher, dock;
+            Rect launcher;
             uint affinity;
-            if(!GetWindowRect(hwnd,out launcher) || GetWindowRgn(hwnd,region)!=0 ||
-               !GetWindowDisplayAffinity(hwnd,out affinity) || affinity!=0x11) return false;
-            var monitor=MonitorFromWindow(hwnd,2);
-            IntPtr h=IntPtr.Zero;
-            while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
-                if(MonitorFromWindow(h,2)==monitor && GetWindowRect(h,out dock))
-                    return dock.T-launcher.B==14;
-            }
-            return false;
+            var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
+            return GetWindowRect(hwnd,out launcher) && GetWindowRgn(hwnd,region)==0 &&
+                   GetWindowDisplayAffinity(hwnd,out affinity) && affinity==0x11 &&
+                   GetMonitorInfoW(MonitorFromWindow(hwnd,0),ref info) && launcher.Equals(info.Bounds);
         } finally { DeleteObject(region); SetThreadDpiAwarenessContext(old); }
     }
+    public static void ClickCoverControl(IntPtr hwnd) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect box;GetWindowRect(hwnd,out box);
+            uint dpi=GetDpiForWindow(hwnd);
+            int point=((int)(16*dpi/96)<<16)|(box.R-box.L-(int)(18*dpi/96));
+            SetCursorPos(box.L+(point&0xffff),box.T+(point>>16));
+            PostMessageW(hwnd,0x0200,UIntPtr.Zero,new IntPtr(point));
+            PostMessageW(hwnd,0x0202,UIntPtr.Zero,new IntPtr(point));
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+    public static bool SquareCover(IntPtr hwnd) {
+        Rect box;
+        return GetWindowRect(hwnd,out box) && box.R-box.L>=260 && box.R-box.L==box.B-box.T;
+    }
     public static bool Visible(IntPtr h) {return IsWindowVisible(h);}
-    public static void MoveOverIsland(IntPtr h) {PostMessageW(h,0x0200,UIntPtr.Zero,new IntPtr((10<<16)|50));}
-    public static void LeaveIsland(IntPtr h) {PostMessageW(h,0x02a3,UIntPtr.Zero,IntPtr.Zero);}
+    public static void MoveOverIsland(IntPtr h) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect box;GetWindowRect(h,out box);
+            SetCursorPos((box.L+box.R)/2,(box.T+box.B)/2);
+            PostMessageW(h,0x0200,UIntPtr.Zero,new IntPtr(((box.B-box.T)/2<<16)|((box.R-box.L)/2)));
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+    public static void LeaveIsland(IntPtr h) {
+        var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            if(GetMonitorInfoW(MonitorFromWindow(h,0),ref info))
+                SetCursorPos((info.Bounds.L+info.Bounds.R)/2,(info.Bounds.T+info.Bounds.B)/2);
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
     public static void ClickIsland(IntPtr h) {PostMessageW(h,0x0202,UIntPtr.Zero,new IntPtr((10<<16)|50));}
 }
 '@
@@ -262,6 +286,10 @@ foreach ($mode in 'graceful','forced') {
         Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'Click did not expand the Island.'
         [ShellSnapshot]::ClickIsland($island)
         Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Second click did not collapse the Island.'
+        [ShellSnapshot]::ClickCoverControl($island)
+        Wait-Until { [ShellSnapshot]::SquareCover($island) } 'Cover control did not expand the Island into a square.'
+        [ShellSnapshot]::ClickCoverControl($island)
+        Wait-Until { [ShellSnapshot]::WindowWidth($island) -eq $compact } 'Cover control did not return to the compact Island.'
         if($TestTrayOverflow) {
             [ShellSnapshot]::ToggleTray()
             Wait-Until { [ShellSnapshot]::AppTrayVisible() } 'Glass tray did not open.'
@@ -271,15 +299,15 @@ foreach ($mode in 'graceful','forced') {
         }
         [ShellSnapshot]::ClickDockLauncher($ui.Id)
         Wait-Until { [ShellSnapshot]::Launcher() -ne [IntPtr]::Zero } 'Dock did not open the launcher.'
-        if (![ShellSnapshot]::LauncherAboveDock([ShellSnapshot]::Launcher())) {
-            throw 'Launcher gap or rounded clipping differs from the intended geometry.'
+        if (![ShellSnapshot]::FullScreenLauncher([ShellSnapshot]::Launcher())) {
+            throw 'Launcher does not cover the active display or its glass window settings differ.'
         }
         Wait-Until { [ShellSnapshot]::GetForegroundWindow() -eq [ShellSnapshot]::Launcher() } 'Launcher did not gain keyboard focus.'
         if([ShellSnapshot]::MoveCursor($false)) {
             $openLauncher = [ShellSnapshot]::Launcher()
             Wait-Until {
                 [ShellSnapshot]::ActiveDockOnPrimary($false) -and
-                [ShellSnapshot]::LauncherAboveDock($openLauncher) -and
+                [ShellSnapshot]::FullScreenLauncher($openLauncher) -and
                 [ShellSnapshot]::Launcher() -eq $openLauncher -and
                 [ShellSnapshot]::GetForegroundWindow() -eq $openLauncher -and
                 !(@([ShellSnapshot]::Bars()) -match ' True$')

@@ -32,7 +32,7 @@ bool coversMonitor(HWND h, const Monitor& m) {
     if (IsZoomed(h) && (GetWindowLongPtrW(h,GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
     wchar_t cls[64]{};
     GetClassNameW(h, cls, 64);
-    if (!wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman") || wcsstr(cls,L"TrayWnd")) return false;
+    if (!wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman") || wcsstr(cls,L"TrayWnd") || !wcscmp(cls,L"macOS-for-Windows.Launcher")) return false;
     RECT r{};
     if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))) &&
         !GetWindowRect(h, &r)) return false;

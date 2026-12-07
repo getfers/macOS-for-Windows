@@ -18,9 +18,8 @@ For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup crea
 | Click an icon | Activate its first window, or launch a pinned executable |
 | Right-click an icon | Select a window, pin or unpin the application |
 | Drop an EXE or an application shortcut onto a Dock | Pin its executable on the Dock |
-| Scroll a crowded Dock | Page through the applications that fit on that monitor |
-| Press either Win key or click the Dock grid | Open the installed-app launcher |
-| Type in the launcher | Search installed desktop and packaged apps across all categories |
+| Press either Win key or click the Dock grid | Open the fullscreen launcher on the active monitor |
+| Click the search field and type | Search installed desktop and packaged apps across all categories |
 | Press Enter or click a result | Launch that app |
 | Click the input indicator or speaker in the Dock | Cycle the focused window's input layout or open the volume mixer |
 | Click the bell or date in the Dock | Open the notification panel and launch Windows Notification Center |
@@ -29,9 +28,9 @@ For installation in Program Files, run `macOS-for-Windows-Setup.exe`. Setup crea
 | Click the caret in the Dock | Open background application icons and the Exit command |
 | Click − or + | Change the default multimedia output volume by five percentage points |
 
-The Dock groups windows by executable path and displays up to six apps per page. Dots identify groups with open windows. A foreground fullscreen window hides overlays on the display it covers. A player must publish a Windows system media session to provide metadata, artwork or transport controls. The Island shows an animated playback indicator while the selected session is playing.
+The Dock groups windows by Windows app identity or executable path. It widens, scales the icons and wraps them into extra rows as needed. Dots identify groups with open windows. A foreground fullscreen app hides overlays on the display it covers. Hover over the Island to reveal the cover button. It toggles a square with the selected Windows media session's thumbnail, source icon and animated playback indicator. Thumbnail availability depends on the player.
 
-The launcher is anchored 14 physical pixels above the Dock. At 100% scale it is 680 × 460 pixels and fits six columns by four rows on displays with enough space. A startup worker caches AppsFolder entries, Start Menu shortcuts and their original Shell icons. The render thread creates Direct2D bitmaps in batches on its own device context. The mixer displays master volume, the default output device and sound sessions on that device. Click the output row for Windows sound settings or scroll to reach more sessions. Interface labels are displayed in Russian. Windows and installed apps supply app names, audio device names and track metadata in their own languages.
+The launcher fills the active monitor with a glass backdrop. The search field sits at the top center and the centered app area preserves the category cards and the six-column app grid. A startup worker caches AppsFolder entries, Start Menu shortcuts and their original Shell icons. The render thread creates Direct2D bitmaps in batches on its own device context. Each launch uses the registered Shell item or its shortcut independently of its icon. The mixer shows master and app levels in draggable glass capsules. Click the output row for Windows sound settings or scroll to reach more sessions. Interface labels are displayed in Russian. Windows and installed apps supply app names, audio device names and track metadata in their own languages.
 
 ## Configuration
 
@@ -81,7 +80,7 @@ The native self-test checks signed monitor coordinates, work-area remapping, DPI
 
 On an interactive Windows 11 desktop, verify mixed-DPI displays, a display disconnect, fullscreen enter/leave, pin/drop/reload and supported media-player controls. Compare all monitors' taskbar visibility and work areas before launch and after both graceful and forced UI-process exit. A hosted build cannot establish physical refresh cadence, the visual result of acrylic or a working-set ceiling on another GPU.
 
-To run the interactive regression check, close any running instance, leave the pointer away from the Island, and run the following command. The script starts two short sessions on your current desktop. It checks launcher placement and the Island's compact, hover and click states, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases. Add `-TestTrayOverflow` on a desktop with hidden notification icons to check that the glass tray opens and closes while the taskbar and native flyout stay hidden.
+To run the interactive regression check, close any running instance, leave the pointer away from the Island, and run the following command. The script starts two short sessions on your current desktop. It checks fullscreen launcher placement and the Island's compact, hover and square artwork modes, records CPU time and working sets, and compares Explorer's state after a graceful exit and a forced UI-process exit. The recovery process must exit in both cases. Add `-TestTrayOverflow` on a desktop with hidden notification icons to check that the glass tray opens and closes while the taskbar and native flyout stay hidden.
 
 ```powershell
 ./tests/Session.ps1 -Executable ./build/Release/macOS-for-Windows.exe

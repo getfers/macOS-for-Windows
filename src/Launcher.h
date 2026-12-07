@@ -9,7 +9,7 @@ class Launcher {
         other, productivity, utilities, developer, games, entertainment, creativity, accessibility, reading, count
     };
     struct AppItem {
-        std::wstring name,path,searchName;
+        std::wstring name,path,searchName,appId,shortcut;
         Category category;
         ComPtr<ID2D1Bitmap1> bitmap;
     };
@@ -25,7 +25,6 @@ class Launcher {
     Renderer& renderer_;
     Glass& glass_;
     GlassPanel pane_;
-    Monitor monitor_;
     UINT layoutDpi_{96};
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> root_;
@@ -33,12 +32,16 @@ class Launcher {
     std::vector<AppItem> items_;
     std::vector<size_t> visible_;
     std::array<std::vector<size_t>,static_cast<size_t>(Category::count)> groups_;
-    std::wstring query_;
+    std::wstring query_,launchError_;
+    ComPtr<ID2D1Bitmap1> fallbackIcon_;
+    bool searchActive_{};
     size_t page_{};
     bool categoryView_{true};
     std::optional<Category> category_;
     float width_{}, height_{};
-    int columns_{};
+    int columns_{},offsetX_{};
+    float gridOffset_{};
+    SIZE panelSize_{};
     static constexpr float gridTop_=62, rowHeight_=92, gridInset_=25, sectionHeader_=25;
     bool closing_{},moving_{};
     double started_{};
@@ -59,8 +62,9 @@ class Launcher {
     void drawCategories();
     void openCategory(Category);
     void goBack();
-    void place(const Monitor&,int dockTop);
-    void focusSearch();
+    void place(const Monitor&);
+    void focusWindow();
+    void drawIcon(const AppItem&,D2D1_RECT_F);
     void draw();
     void fade(float from,float to);
     void close();
@@ -70,8 +74,8 @@ class Launcher {
 public:
     Launcher(Renderer&,Glass&,HWND);
     ~Launcher();
-    void toggle(const Monitor&,int dockTop);
-    void moveTo(const Monitor&,int dockTop);
+    void toggle(const Monitor&);
+    void moveTo(const Monitor&);
     void hide();
     void prepare();
     void backdrop();

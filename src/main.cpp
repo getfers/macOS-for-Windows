@@ -113,14 +113,6 @@ class App {
             return;
         }
     }
-    int dockTop(const Monitor& display) const {
-        for(const auto& overlay:overlays_) {
-            RECT bounds{};
-            if(overlay->isDock() && GetWindowRect(overlay->window(),&bounds)) return bounds.top;
-        }
-        return display.bounds.bottom-px(80,display.dpi);
-    }
-
     void tray() {
         NOTIFYICONDATAW ni{sizeof(ni)}; ni.hWnd=h_; ni.uID=1;
         ni.uFlags=NIF_ICON|NIF_TIP|NIF_MESSAGE; ni.uCallbackMessage=msgTray;
@@ -182,7 +174,7 @@ class App {
                 }
                 if(changedMonitor) o->fadeIn();
             }
-            if(launcher_ && launcher_->visible()) launcher_->moveTo(m,dockTop(m));
+            if(launcher_ && launcher_->visible()) launcher_->moveTo(m);
             gpu_->commit();
             return;
         }
@@ -306,7 +298,7 @@ class App {
             }
             if (LOWORD(w)==openLauncher && launcher_) {
                 screens();
-                if(!layout_.empty()) launcher_->toggle(layout_.front(),dockTop(layout_.front()));
+                if(!layout_.empty()) launcher_->toggle(layout_.front());
             }
             if (LOWORD(w)==exitApp) PostMessageW(h_,WM_CLOSE,0,0);
             if (LOWORD(w)==openConfig) ShellExecuteW(nullptr,L"open",Config::directory().c_str(),nullptr,nullptr,SW_SHOW);

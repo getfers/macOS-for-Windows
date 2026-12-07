@@ -252,6 +252,11 @@ void Glass::render(GlassPanel& panel,HWND window,IDCompositionVisual* root,float
             gpu_.dc->FillGeometry(mask.Get(),gpu_.brush.Get());
         }
         constexpr float rim=1.2f;
+        if(radius==0) {
+            gpu_.brush->SetColor(D2D1::ColorF(.045f,.06f,.095f,.52f));
+            gpu_.dc->FillRectangle(bounds,gpu_.brush.Get());
+            return;
+        }
         const float span=std::min(.15f,radius*1.6f/w);
         const D2D1_GRADIENT_STOP stops[]{{0,D2D1::ColorF(1,1,1,.65f)},{span,D2D1::ColorF(1,1,1,.12f)},
             {1-span,D2D1::ColorF(1,1,1,.12f)},{1,D2D1::ColorF(1,1,1,.65f)}};

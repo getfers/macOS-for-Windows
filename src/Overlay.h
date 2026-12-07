@@ -21,7 +21,8 @@ class Overlay {
     Monitor monitor_;
     OverlayKind kind_;
     bool inside_{}, islandOpen_{}, islandPinned_{};
-    float islandExpansion_{}, islandFrom_{};
+    bool cover_{}, coverTransition_{}, coverHovered_{};
+    float islandFromW_{}, islandFromH_{};
     double islandEpoch_{};
     bool islandMoving_{};
     struct IslandControls {
@@ -38,13 +39,13 @@ class Overlay {
     ComPtr<IDCompositionVisual> root_;
     ComPtr<IDCompositionRectangleClip> islandClip_;
     Layer background_, content_;
-    struct Tile { Layer layer; ComPtr<IDCompositionScaleTransform> scale; Spring spring; };
+    struct Tile { Layer layer; ComPtr<IDCompositionScaleTransform> scale; Spring spring; D2D1_RECT_F bounds; };
     std::vector<Tile> tiles_;
     std::vector<Entry> apps_;
-    size_t first_{};
+    float dockPitch_{},statusScale_{1};
     float widthDip_{}, heightDip_{};
     NowPlaying media_;
-    ComPtr<ID2D1Bitmap1> art_;
+    ComPtr<ID2D1Bitmap1> art_,mediaIcon_;
     std::optional<int> temperature_;
     int weatherCode_{};
     std::optional<RECT> anchor_;
@@ -59,13 +60,25 @@ class Overlay {
     std::map<size_t,ComPtr<ID2D1Bitmap1>> trayImages_;
     size_t trayPage_{};
     std::optional<size_t> trayIndex(float x,float y) const;
-    struct MixerRow { std::wstring name; ComPtr<ISimpleAudioVolume> control; int percent; };
+    struct MixerRow {
+        std::wstring name;
+        ComPtr<ISimpleAudioVolume> control;
+        ComPtr<ID2D1Bitmap1> icon;
+        int percent;
+        float displayed;
+    };
     std::vector<MixerRow> mixer_;
     std::wstring output_;
     int slider_{-2};
+    float masterDisplayed_{};
+    std::optional<int> masterRequested_;
+    double mixerFrameAt_{},masterRequestedAt_{};
+    SIZE cardSize_{};
     size_t mixerStart_{};
     void readMixer();
     void moveSlider(float x);
+    bool mixerFrame(double now);
+    D2D1_RECT_F mixerSlider(int row) const;
     bool island() const { return kind_==OverlayKind::island; }
     bool volume() const { return kind_==OverlayKind::volume; }
     bool notifications() const { return kind_==OverlayKind::notifications; }
@@ -82,17 +95,18 @@ class Overlay {
     void islandContent();
     void drawIslandControls();
     bool islandControlsFrame(double now);
-    bool controlsVisible() const {return islandOpen_ && islandExpansion_==1;}
+    bool controlsVisible() const {return islandOpen_ && !cover_ && !islandMoving_;}
+    bool coverButton(float x,float y) const;
+    float dockControl(float x) const;
     int islandButton(float,float) const;
     void updateIslandVolume(float x);
     void animateIslandControls();
-    void expandIsland(bool open);
+    void expandIsland(bool open,bool cover=false);
 
-    void hover(float x);
-    int index(float x) const;
+    void hover(float x,float y);
+    int tileAt(float x,float y) const;
     void menu(POINT p);
     void click(float x,float y);
-    void scroll(int delta);
     void attach(Layer&);
 public:
     Overlay(Renderer&,Glass&,Monitor,OverlayKind,Actions);

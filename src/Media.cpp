@@ -126,9 +126,10 @@ void Media::run(std::shared_ptr<State> s) {
                     if (changed) {
                         properties.revoke(); playback.revoke();
                         session = current;
-                        out.title.clear(); out.artist.clear(); out.art.reset();
+                        out.title.clear(); out.artist.clear(); out.source.clear(); out.art.reset();
                         out.playing = false;
                         if (session) {
+                            out.source=session.SourceAppUserModelId();
                             properties = session.MediaPropertiesChanged(winrt::auto_revoke,event(MediaCommand::refresh));
                             playback = session.PlaybackInfoChanged(winrt::auto_revoke,event(MediaCommand::playback));
                         }

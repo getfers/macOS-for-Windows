@@ -6,7 +6,7 @@
 #include <thread>
 
 struct NowPlaying {
-    std::wstring title, artist;
+    std::wstring title, artist, source;
     bool session{}, playing{};
     std::shared_ptr<const std::vector<BYTE>> art;
     int volume{-1};
