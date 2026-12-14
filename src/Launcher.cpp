@@ -1,11 +1,13 @@
 #include "Launcher.h"
 #include "Glass.h"
 #include "FrameClock.h"
+#include "InstalledApps.h"
 #include <shobjidl.h>
 #include <propkey.h>
 
 
 namespace {
+constexpr UINT checkActivation=WM_APP+1;
 auto rect(float l,float t,float r,float b) {return D2D1::RectF(l,t,r,b);}
 std::wstring fold(std::wstring text) {
     if (!text.empty()) CharLowerBuffW(text.data(),static_cast<DWORD>(text.size()));
@@ -81,7 +83,9 @@ Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host)
             for(size_t i=start;i<end && !stop.stop_requested();++i) {
                 const auto index=preview[i];
                 const auto& item=items[index];
-                auto icon=Renderer::loadShellIcon(item.path);
+                // A store's launch URI isn't a file or an icon source.
+                auto icon=storeGameUrl(item.path)?nullptr:Renderer::loadShellIcon(item.path);
+                if(!icon && !item.iconPath.empty() && item.iconPath!=item.path) icon=Renderer::loadShellIcon(item.iconPath);
                 if(!icon && !item.shortcut.empty()) icon=Renderer::loadShellIcon(item.shortcut);
                 if(!icon && !item.appId.empty()) icon=Renderer::loadShellIcon(L"shell:AppsFolder\\"+item.appId);
                 if(icon)
@@ -104,7 +108,10 @@ std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
     if(SUCCEEDED(SHCreateItemInKnownFolder(FOLDERID_AppsFolder,0,nullptr,IID_PPV_ARGS(&folder))))
         folder->BindToHandler(nullptr,BHID_EnumItems,IID_PPV_ARGS(&apps));
     std::map<std::wstring,size_t> known;
-    auto add=[&](const std::wstring& name,const std::wstring& path,IShellItem* item) {
+    std::map<std::wstring,size_t> knownNames;
+    auto add=[&](const std::wstring& name,const std::wstring& path,IShellItem* item,bool game=false,
+                 const std::wstring& iconPath=std::wstring{}) {
+        if(name.empty() || path.empty()) return;
         auto key=fold(path);
         std::wstring metadata=name+L" "+path;
         ComPtr<IShellItem2> details;
@@ -132,7 +139,9 @@ std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
             } else if(categories.vt==VT_LPWSTR && categories.pwszVal) metadata+=L" "+std::wstring(categories.pwszVal);
         }
         PropVariantClear(&categories);
-        items.push_back({name,path,fold(name),std::move(appId),shortcut?path:L"",classify(std::move(metadata)),{}});
+        knownNames.try_emplace(fold(name),items.size());
+        items.push_back({name,path,fold(name),std::move(appId),shortcut?path:L"",iconPath,
+                         game?Category::games:classify(std::move(metadata)),{}});
     };
     for (ComPtr<IShellItem> item;!stop.stop_requested() && apps && apps->Next(1,item.ReleaseAndGetAddressOf(),nullptr)==S_OK;) {
         PWSTR name{},path{};
@@ -143,25 +152,50 @@ std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
     }
     // AppsFolder aggregates packaged and classic apps. Add Start shortcuts that
     // Shell hasn't indexed in AppsFolder, such as a newly installed user shortcut.
-    for(const auto* folderId:{&FOLDERID_Programs,&FOLDERID_CommonPrograms}) {
+    for(const auto* folderId:{&FOLDERID_Programs,&FOLDERID_CommonPrograms,&FOLDERID_Desktop,&FOLDERID_PublicDesktop}) {
         PWSTR path{};
         if(FAILED(SHGetKnownFolderPath(*folderId,KF_FLAG_DONT_VERIFY,nullptr,&path))) continue;
         std::error_code error;
+        const bool desktop=folderId==&FOLDERID_Desktop || folderId==&FOLDERID_PublicDesktop;
         fs::recursive_directory_iterator file(path,fs::directory_options::skip_permission_denied,error),end;
         CoTaskMemFree(path);
         while(!stop.stop_requested() && file!=end && !error) {
             const auto shortcut=file->path();
-            if((samePath(shortcut.extension(),L".lnk") || samePath(shortcut.extension(),L".url")) &&
+            if(desktop) file.disable_recursion_pending();
+            const bool url=samePath(shortcut.extension(),L".url");
+            bool game=false;
+            if(url && file->is_regular_file(error)) {
+                wchar_t target[2048]{};
+                GetPrivateProfileStringW(L"InternetShortcut",L"URL",L"",target,ARRAYSIZE(target),shortcut.c_str());
+                game=storeGameUrl(fold(target));
+            }
+            if(((!desktop && url) || samePath(shortcut.extension(),L".lnk") ||
+                samePath(shortcut.extension(),L".exe") || game) &&
                 file->is_regular_file(error)) {
                 SHFILEINFOW shell{};
                 auto name=SHGetFileInfoW(shortcut.c_str(),0,&shell,sizeof(shell),SHGFI_DISPLAYNAME)?
                           std::wstring(shell.szDisplayName):shortcut.stem().wstring();
                 ComPtr<IShellItem> link;
                 SHCreateItemFromParsingName(shortcut.c_str(),nullptr,IID_PPV_ARGS(&link));
-                add(name,shortcut.wstring(),link.Get());
+                add(name,shortcut.wstring(),link.Get(),game);
             }
             if(!error) file.increment(error);
         }
+    }
+    for(const auto& app:installedApps(stop)) {
+        const auto existing=knownNames.find(fold(app.name));
+        if(existing!=knownNames.end()) {
+            auto& item=items[existing->second];
+            // Merge store metadata into a matching shortcut, retaining its native icon.
+            if(app.game && !item.shortcut.empty() && !storeGameUrl(item.path)) {
+                item.category=Category::games;
+                item.iconPath=app.icon;
+                if(item.path==item.shortcut) item.path=app.path;
+                continue;
+            }
+            if(!app.game && !item.shortcut.empty()) continue;
+        }
+        add(app.name,app.path,nullptr,app.game,app.icon);
     }
     std::stable_sort(items.begin(),items.end(),[](const auto& a,const auto& b){
         return CompareStringOrdinal(a.name.c_str(),-1,b.name.c_str(),-1,TRUE)==CSTR_LESS_THAN;
@@ -209,10 +243,11 @@ void Launcher::toggle(const Monitor& monitor) {
         check(target_->SetRoot(root_.Get()));
     }
     closing_=false;
-    query_.clear();launchError_.clear();category_.reset();page_=0;searchActive_=false;
+    query_.clear();launchError_.clear();category_.reset();page_=0;
+    KillTimer(window_,1);searchActive_=searchMoving_=caret_=false;searchLevel_=0;
     place(monitor);
     draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
-    ShowWindow(window_,SW_SHOW);
+    ShowWindow(window_,SW_SHOWNOACTIVATE);
     focusWindow();
     PostMessageW(host_,msgWindows,0,0);
 }
@@ -223,7 +258,7 @@ void Launcher::place(const Monitor& monitor) {
     width_=w*96.f/layoutDpi_*.88f;
     height_=h*96.f/layoutDpi_;
     columns_=std::clamp(int(width_/110),1,7);
-    gridTop_=std::max(64.f,height_*.09f);
+    gridTop_=std::max(86.f,height_*.09f);
     gridBottom_=std::max(gridTop_+1,height_*.95f);
     offsetX_=(w-px(width_,layoutDpi_))/2;
     require(SetWindowPos(window_,HWND_TOPMOST,b.left,b.top,w,h,SWP_NOACTIVATE));
@@ -281,11 +316,12 @@ size_t Launcher::pageCount() const {
     return capacity?std::max(size_t(1),(total+capacity-1)/capacity):1;
 }
 D2D1_RECT_F Launcher::viewButton() const {
-    return rect(width_-129,26,width_,56);
+    return rect(width_-129,46,width_,76);
 }
 D2D1_RECT_F Launcher::searchField() const {
     const float half=std::clamp(width_/2-140,36.f,174.f);
-    return rect(width_/2-half,26,width_/2+half,56);
+    // The centered Island occupies the first 38 DIPs, including its top margin.
+    return rect(width_/2-half-7*searchLevel_,46-searchLevel_,width_/2+half+7*searchLevel_,76+searchLevel_);
 }
 D2D1_RECT_F Launcher::categoryCell(size_t slot) const {
     const size_t row=slot/columns_;
@@ -301,9 +337,10 @@ D2D1_RECT_F Launcher::backButton() const {
     return rect(0,gridTop_,90,gridTop_+27);
 }
 void Launcher::drawIcon(const AppItem& app,D2D1_RECT_F bounds) {
-    if(!app.bitmap && !fallbackIcon_)
-        fallbackIcon_=renderer_.iconBitmap(CopyIcon(LoadIconW(nullptr,IDI_APPLICATION)));
-    if(auto* bitmap=app.bitmap?app.bitmap.Get():fallbackIcon_.Get()) renderer_.dc->DrawBitmap(bitmap,bounds);
+    if(app.bitmap) {renderer_.dc->DrawBitmap(app.bitmap.Get(),bounds);return;}
+    const float side=std::min(bounds.right-bounds.left,bounds.bottom-bounds.top);
+    glassTile(renderer_,bounds,side*.23f,.23f);
+    renderer_.text(app.category==Category::games?L"\uE7FC":L"\uECAA",bounds,std::max(5.f,side*.49f),ink,false,true,true);
 }
 void Launcher::drawCategories() {
     const size_t capacity=categoryCapacity();
@@ -359,10 +396,6 @@ void Launcher::draw() {
     }
     renderer_.paint(panel_,size.cx,size.cy,layoutDpi_,[&]{
         const auto view=viewButton();
-        const auto search=searchField();
-        glassTile(renderer_,search,13.5f,searchActive_?.20f:.11f);
-        renderer_.text(L"\uE721",rect(search.left+12,search.top,search.left+34,search.bottom),15,ink,false,false,true);
-        renderer_.text(query_.empty()?L"Поиск приложений…":query_,rect(search.left+38,search.top,search.right-10,search.bottom),14,ink);
         glassTile(renderer_,view,13.5f);
         renderer_.text(categoryView_?L"Вид: Категория":L"Вид: Список",view,12,ink,true,true);
         if(category_) {
@@ -404,7 +437,40 @@ void Launcher::draw() {
     });
     check(panel_.visual->SetOffsetX(float(offsetX_)));
     check(panel_.visual->SetOffsetY((1-opacity_)*px(12,layoutDpi_)));
-    renderer_.commit();
+    drawSearch();renderer_.commit();
+}
+void Launcher::drawSearch() {
+    auto field=searchField();
+    const float layerWidth=std::min(width_,390.f),origin=(width_-layerWidth)/2;
+    const SIZE size{px(layerWidth,layoutDpi_),px(86,layoutDpi_)};
+    if(!searchLayer_.visual || searchSize_.cx!=size.cx || searchSize_.cy!=size.cy) {
+        if(searchLayer_.visual) check(root_->RemoveVisual(searchLayer_.visual.Get()));
+        searchLayer_=renderer_.surface(size.cx,size.cy);searchSize_=size;
+        check(root_->AddVisual(searchLayer_.visual.Get(),TRUE,nullptr));
+    }
+    check(searchLayer_.visual->SetOffsetX(float(offsetX_+px(origin,layoutDpi_))));
+    check(searchLayer_.visual->SetOffsetY((1-opacity_)*px(12,layoutDpi_)));
+    field.left-=origin;field.right-=origin;
+    renderer_.paint(searchLayer_,size.cx,size.cy,layoutDpi_,[&]{
+        if(searchLevel_>0) for(float spread:{5.f,3.f,1.f}) {
+            renderer_.rounded(rect(field.left-spread,field.top-spread,field.right+spread,field.bottom+spread),
+                16+spread,D2D1::ColorF(.64f,.83f,1,.04f*searchLevel_));
+        }
+        glassTile(renderer_,field,15,.11f+.11f*searchLevel_);
+        if(searchLevel_>0) renderer_.rounded(field,15,D2D1::ColorF(.78f,.9f,1,.64f*searchLevel_),true);
+        renderer_.text(L"\uE721",rect(field.left+12,field.top,field.left+34,field.bottom),15,ink,false,false,true);
+        const auto label=rect(field.left+38,field.top,field.right-10,field.bottom);
+        if(query_.empty() && !searchActive_) renderer_.text(L"Поиск приложений…",label,14,ink);
+        else renderer_.searchText(query_,label,ink,searchActive_ && caret_);
+    });
+}
+void Launcher::setSearchActive(bool active) {
+    if(searchActive_==active) return;
+    searchActive_=active;caret_=active;
+    searchFrom_=searchLevel_;searchStarted_=frameTime();searchMoving_=true;
+    KillTimer(window_,1);
+    if(active && GetCaretBlinkTime()!=INFINITE) SetTimer(window_,1,std::max(100u,GetCaretBlinkTime()),nullptr);
+    drawSearch();renderer_.commit();PostMessageW(host_,msgRequestFrame,0,0);
 }
 void Launcher::fade(float from,float to) {
     if(!effect_) {check(renderer_.comp->CreateEffectGroup(&effect_));check(root_->SetEffect(effect_.Get()));}
@@ -413,15 +479,22 @@ void Launcher::fade(float from,float to) {
     PostMessageW(host_,msgRequestFrame,0,0);
 }
 bool Launcher::frame(double now) {
-    if(!moving_) return false;
+    if(searchMoving_) {
+        const double time=(now-searchStarted_)/.17;
+        searchLevel_=std::lerp(searchFrom_,searchActive_?1.f:0.f,float(springProgress(time)));
+        searchMoving_=time<1;
+        drawSearch();renderer_.commit();
+    }
+    if(!moving_) return searchMoving_;
     double t=(now-started_)/.18;
     opacity_=std::lerp(from_,to_,float(springProgress(t)));
     check(effect_->SetOpacity(opacity_));
     check(panel_.visual->SetOffsetY((1-opacity_)*px(12,layoutDpi_)));
+    check(searchLayer_.visual->SetOffsetY((1-opacity_)*px(12,layoutDpi_)));
     renderer_.commit();
     moving_=t<1;
     if(!moving_ && closing_) hide();
-    return moving_;
+    return moving_ || searchMoving_;
 }
 void Launcher::backdrop() {
     if(visible()) glass_.render(pane_,window_,root_.Get(),0);
@@ -432,7 +505,9 @@ void Launcher::hide() {
     closing_=true;
     ShowWindow(window_,SW_HIDE);
     if(returnFocus) SetForegroundWindow(previousForeground_);
-    moving_=closing_=false;opacity_=0;
+    KillTimer(window_,1);
+    moving_=closing_=searchMoving_=searchActive_=false;opacity_=0;
+    if(searchLayer_.visual) {root_->RemoveVisual(searchLayer_.visual.Get());searchLayer_={};}
     PostMessageW(host_,msgWindows,0,0);
     if(panel_.visual) {
         root_->RemoveVisual(panel_.visual.Get());
@@ -443,6 +518,10 @@ void Launcher::hide() {
         pane_={};
         renderer_.comp->Commit();
     }
+}
+void Launcher::dismissOutside(POINT pt) {
+    RECT bounds{};
+    if(categoryOpen() && GetWindowRect(window_,&bounds) && !PtInRect(&bounds,pt)) hide();
 }
 void Launcher::close() {
     if(closing_) return;
@@ -456,13 +535,16 @@ void Launcher::launch(size_t index) {
         SHELLEXECUTEINFOW cmd{sizeof(cmd)};
         cmd.hwnd=window_;cmd.fMask=SEE_MASK_FLAG_NO_UI;cmd.nShow=SW_SHOWNORMAL;
         PIDLIST_ABSOLUTE pidl{};
-        if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))) {
+        if(!storeGameUrl(path) && SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))) {
             cmd.fMask|=SEE_MASK_IDLIST;cmd.lpIDList=pidl;
             const auto opened=ShellExecuteExW(&cmd);
             CoTaskMemFree(pidl);
             if(opened) return true;
         }
         cmd.fMask=SEE_MASK_FLAG_NO_UI;cmd.lpIDList=nullptr;cmd.lpFile=path.c_str();
+        const auto file=fs::path(path);
+        const auto directory=file.is_absolute() && !path.starts_with(L"::")?file.parent_path().wstring():std::wstring{};
+        if(!directory.empty()) cmd.lpDirectory=directory.c_str();
         return ShellExecuteExW(&cmd)!=FALSE;
     };
     bool opened=execute(item.shortcut);
@@ -487,12 +569,22 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
 }
 LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
     switch(msg) {
-    case WM_ACTIVATE:if(LOWORD(w)==WA_INACTIVE && IsWindowVisible(window_)) close();return 0;
+    case WM_ACTIVATE:
+        // Attaching and detaching the foreground queue during a Win-key open
+        // can transiently deactivate us. Check ownership after focus settles.
+        if(LOWORD(w)==WA_INACTIVE && visible() && !closing_) PostMessageW(window_,checkActivation,0,0);
+        return 0;
+    case checkActivation:
+        if(visible() && GetForegroundWindow()!=window_) close();
+        return 0;
     case WM_DPICHANGED:PostMessageW(host_,msgDisplays,0,0);return 0;
     case WM_KEYDOWN:
         if(w==VK_ESCAPE) {if(category_) goBack();else close();}
         if(w==VK_RETURN && searchActive_ && !query_.empty()) launch(page_*appCapacity());
         if(w==VK_NEXT || w==VK_PRIOR) {if(w==VK_NEXT) ++page_;else if(page_) --page_;draw();}
+        return 0;
+    case WM_TIMER:
+        if(w==1 && searchActive_ && !closing_) {caret_=!caret_;drawSearch();renderer_.commit();}
         return 0;
     case WM_CHAR:
         if(!searchActive_) return 0;
@@ -501,16 +593,26 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
             if(last>=0xdc00 && last<=0xdfff && !query_.empty()) query_.pop_back();
         } else if(w>=32 && w!=127 && query_.size()<100) query_.push_back(static_cast<wchar_t>(w));
         else return 0;
-        page_=0;launchError_.clear();draw();return 0;
+        caret_=true;page_=0;launchError_.clear();draw();return 0;
+    case WM_RBUTTONUP: {
+        if(!category_) break;
+        const float x=(GET_X_LPARAM(l)-offsetX_)*96.f/layoutDpi_,y=GET_Y_LPARAM(l)*96.f/layoutDpi_;
+        if(contains(searchField(),x,y) || contains(backButton(),x,y) || contains(viewButton(),x,y)) return 0;
+        const auto capacity=appCapacity();
+        for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n)
+            if(contains(appSlot(n),x,y)) return 0;
+        hide();return 0;
+    }
     case WM_MOUSEWHEEL:
         if(GET_WHEEL_DELTA_WPARAM(w)<0) ++page_;
         else if(page_) --page_;
         draw();return 0;
     case WM_LBUTTONDOWN: {
+        if(!visible() || closing_) return 0;
         const bool clicked=contains(searchField(),(GET_X_LPARAM(l)-offsetX_)*96.f/layoutDpi_,
                                     GET_Y_LPARAM(l)*96.f/layoutDpi_);
         if(clicked) focusWindow();
-        if(searchActive_!=clicked) {searchActive_=clicked;draw();}
+        setSearchActive(clicked);
         return 0;
     }
     case WM_LBUTTONUP:{
@@ -535,7 +637,8 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
                 if(contains(appSlot(n),x,y)) {launch(page_*capacity+n);return 0;}
             }
         }
-        close();return 0;
+        if(category_) hide();else close();
+        return 0;
     }
     }
     return DefWindowProcW(window_,msg,w,l);

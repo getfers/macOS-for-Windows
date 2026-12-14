@@ -4,6 +4,8 @@
 #include "WindowAnimator.h"
 #include "FrameClock.h"
 #include "TaskbarController.h"
+#include "Resource.h"
+#include "InstalledApps.h"
 #include <dbt.h>
 #include <powersetting.h>
 #include <cstdlib>
@@ -13,7 +15,14 @@ std::atomic<HANDLE> restoreEvent{};
 std::atomic<HWND> mainWindow{};
 constexpr ULONG_PTR replayMarker=0x4c41554e;
 constexpr UINT weatherReady=WM_APP+20;
-constexpr UINT winReleased=WM_APP+21;
+constexpr UINT winReleased=WM_APP+21, outsideClick=WM_APP+22, physicalWin=WM_APP+23;
+LRESULT CALLBACK mouseClick(int code,WPARAM event,LPARAM data) {
+    if(code==HC_ACTION && (event==WM_LBUTTONDOWN || event==WM_RBUTTONDOWN)) {
+        const auto& click=*reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+        if(auto h=mainWindow.load()) PostMessageW(h,outsideClick,event,MAKELPARAM(click.pt.x,click.pt.y));
+    }
+    return CallNextHookEx(nullptr,code,event,data);
+}
 // Consume both edges and autorepeat. Overlapping Win keys share one gesture.
 LRESULT CALLBACK startKey(int code,WPARAM event,LPARAM data) {
     static unsigned held{};
@@ -36,7 +45,7 @@ LRESULT CALLBACK startKey(int code,WPARAM event,LPARAM data) {
         const bool first=held==0;
         held|=bit;
         if(first) {
-            if(auto h=mainWindow.load()) PostMessageW(h,WM_COMMAND,openLauncher,0);
+            if(auto h=mainWindow.load()) PostMessageW(h,(key.flags&LLKHF_INJECTED)?WM_COMMAND:physicalWin,openLauncher,0);
         }
     } else {
         const unsigned previous=held;
@@ -73,7 +82,9 @@ class App {
     UINT taskbarCreated_{RegisterWindowMessageW(L"TaskbarCreated")};
     HPOWERNOTIFY power_{};
     HANDLE guardWait_{};
-    HHOOK startHook_{};
+    HHOOK startHook_{}, mouseHook_{};
+    bool inFullscreen_{};
+    HWND fullscreenOverride_{};
     Config config_;
     std::vector<Monitor> layout_;
     std::unique_ptr<Renderer> gpu_;
@@ -116,7 +127,7 @@ class App {
     void tray() {
         NOTIFYICONDATAW ni{sizeof(ni)}; ni.hWnd=h_; ni.uID=1;
         ni.uFlags=NIF_ICON|NIF_TIP|NIF_MESSAGE; ni.uCallbackMessage=msgTray;
-        ni.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
+        ni.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDI_MACOS_FOR_WINDOWS));
         wcscpy_s(ni.szTip,L"macOS-for-Windows");
         added_=Shell_NotifyIconW(NIM_ADD,&ni)!=FALSE;
     }
@@ -141,7 +152,41 @@ class App {
         catch (...) {MessageBoxW(h_,L"Не удалось сохранить config.json.",L"macOS-for-Windows",MB_ICONERROR);}
     }
     bool launcherOpen() const {return launcher_ && launcher_->visible();}
+    bool fullScreenOnActiveMonitor(HWND fg) const {
+        return !layout_.empty() && coversMonitor(fg,layout_.front()) && !isBrowserWindow(fg);
+    }
+    void updateVisibility(HWND foreground) {
+        const bool launcherVisible=launcherOpen();
+        if(!launcherVisible) fullscreenOverride_=nullptr;
+        const bool fullscreen=fullScreenOnActiveMonitor(foreground) &&
+                              !(launcherVisible && fullscreenOverride_==foreground);
+        if(fullscreen && !inFullscreen_ && gpu_) animator_=std::make_unique<WindowAnimator>(h_,*gpu_);
+        inFullscreen_=fullscreen;
+        if(inFullscreen_ && launcherVisible) launcher_->hide();
+        for(auto& o:overlays_) {
+            o->suspend(inFullscreen_);
+            o->visibility(foreground,launcherOpen());
+        }
+    }
+    void watchOutsideClicks() {
+        const bool needed=(launcher_ && launcher_->categoryOpen()) ||
+            std::any_of(overlays_.begin(),overlays_.end(),[](const auto& o){return o->dismissible();});
+        if(needed && !mouseHook_) mouseHook_=SetWindowsHookExW(WH_MOUSE_LL,mouseClick,GetModuleHandleW(nullptr),0);
+        if(!needed && mouseHook_) {UnhookWindowsHookEx(mouseHook_);mouseHook_=nullptr;}
+    }
+    void openStart(bool physical) {
+        screens();
+        if(!launcher_ || layout_.empty()) return;
+        const auto fg=GetForegroundWindow();
+        const bool fullscreen=fullScreenOnActiveMonitor(fg);
+        if(fullscreen && !physical) return;
+        if(fullscreen) fullscreenOverride_=fg;
+        launcher_->toggle(layout_.front());
+        updateVisibility(GetForegroundWindow());raiseOverLauncher();updatePointer();
+    }
     void updatePointer() {
+        watchOutsideClicks();
+        if(inFullscreen_) return;
         POINT cursor{};
         if(!GetCursorPos(&cursor)) return;
         const bool launcherVisible=launcherOpen();
@@ -150,8 +195,8 @@ class App {
         });
         for(auto& o:overlays_) o->pointer(cursor,keepDock,launcherVisible);
     }
-    void raiseDockOverLauncher() {
-        if(launcherOpen()) for(auto& o:overlays_) if(o->isDock()) o->raise();
+    void raiseOverLauncher() {
+        if(launcherOpen()) for(auto& o:overlays_) if(o->isDock() || o->islandPanel()) o->raise();
     }
     void screens(bool force=false) {
         auto screens=monitors();
@@ -181,7 +226,6 @@ class App {
             for(auto& o:overlays_) {
                 o->moveTo(m,dockBounds);
                 o->setDockAutoHide(config_.dockAutoHide);
-                o->visibility(fg,launcherOpen());
                 if(o->isDock()) {
                     RECT bounds{};
                     if(GetWindowRect(o->window(),&bounds)) dockBounds=bounds;
@@ -189,7 +233,7 @@ class App {
                 if(changedMonitor) o->fadeIn();
             }
             if(launcherOpen()) launcher_->moveTo(m);
-            raiseDockOverLauncher();updatePointer();
+            updateVisibility(fg);raiseOverLauncher();updatePointer();
             gpu_->commit();
             return;
         }
@@ -203,10 +247,8 @@ class App {
         overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::volume,actions));
         overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::notifications,actions));
         overlays_.push_back(std::make_unique<Overlay>(*gpu_,*glass_,m,OverlayKind::tray,actions));
-        for(auto& o:overlays_) {
-            o->setDockAutoHide(config_.dockAutoHide);
-            o->visibility(fg,launcherOpen());
-        }
+        for(auto& o:overlays_) o->setDockAutoHide(config_.dockAutoHide);
+        updateVisibility(fg);
         updatePointer();
         updateWeather();
         gpu_->releaseScratch();
@@ -215,7 +257,8 @@ class App {
         entries_=tracker_.collect(config_.pins);
         gpu_->prune(entries_);
         auto fg=GetForegroundWindow();
-        for(auto& o:overlays_) {o->updateApps(entries_);o->visibility(fg,launcherOpen());}
+        for(auto& o:overlays_) o->updateApps(entries_);
+        updateVisibility(fg);
         updatePointer();
     }
     void clock() {
@@ -225,7 +268,7 @@ class App {
         SetTimer(h_,1,60000-(t.wSecond*1000+t.wMilliseconds),nullptr);
     }
     void animateWindow(DWORD event,HWND source) {
-        if(!animator_) return;
+        if(!animator_ || inFullscreen_ || fullScreenOnActiveMonitor(GetForegroundWindow())) return;
         if(event==EVENT_OBJECT_DESTROY) {
             auto bounds=tracker_.takeBounds(source);
             if(bounds && !layout_.empty() &&
@@ -293,7 +336,19 @@ class App {
                 updateWeather();
             }
             return 0;
+        case physicalWin:openStart(true);return 0;
+        case outsideClick:{
+            POINT at{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+            MenuAction toggle{};
+            if(w==WM_LBUTTONDOWN) for(const auto& o:overlays_) if(o->isDock()) toggle=o->dockPopupAt(at);
+            for(auto& o:overlays_) o->dismissOutside(at,(o->trayPanel() && toggle==openTray) ||
+                (o->volumePanel() && toggle==openVolume) || (o->notificationPanel() && toggle==openNotifications));
+            if(launcher_) launcher_->dismissOutside(at);
+            watchOutsideClicks();return 0;
+        }
         case WM_COMMAND:
+            if(inFullscreen_ && (LOWORD(w)==openTray || LOWORD(w)==openVolume || LOWORD(w)==openNotifications ||
+                                LOWORD(w)==systemNotifications)) return 0;
             if(LOWORD(w)==openTray) {
                 for(auto& o:overlays_) if(o->trayPanel()) {anchorPopup(*o);o->showTray();}
             }
@@ -316,11 +371,7 @@ class App {
                 auto display=MonitorFromWindow(reinterpret_cast<HWND>(l),MONITOR_DEFAULTTONEAREST);
                 for(auto& o:overlays_) if(o->display()==display && o->volumePanel()) {anchorPopup(*o);o->showVolume();}
             }
-            if (LOWORD(w)==openLauncher && launcher_) {
-                screens();
-                if(!layout_.empty()) launcher_->toggle(layout_.front());
-                raiseDockOverLauncher();updatePointer();
-            }
+            if (LOWORD(w)==openLauncher) openStart(false);
             if(LOWORD(w)==toggleDockAutoHide) {
                 try {
                     Config next=config_;
@@ -340,7 +391,7 @@ class App {
                 ++weatherRequest_;weather_.reset();
                 windows();screens(true);refreshWeather();
             }
-            return 0;
+            watchOutsideClicks();return 0;
         case msgLauncherReady:if(launcher_) launcher_->prepare();return 0;
         case msgDockToggle:toggleWindow(reinterpret_cast<HWND>(l));return 0;
         case msgSnapshot:
@@ -453,6 +504,7 @@ public:
     ~App() {
         frames_.reset();
         if(startHook_) UnhookWindowsHookEx(startHook_);
+        if(mouseHook_) UnhookWindowsHookEx(mouseHook_);
         animator_.reset();
         launcher_.reset();
         overlays_.clear();
@@ -483,6 +535,16 @@ int requestExit() {
     return WaitForSingleObject(process.value,15000)==WAIT_OBJECT_0?0:2;
 }
 int selfTest() {
+    const auto module=GetModuleHandleW(nullptr);
+    for(int size:{16,32,48,256}) {
+        const auto icon=static_cast<HICON>(LoadImageW(module,MAKEINTRESOURCEW(IDI_MACOS_FOR_WINDOWS),
+                                                      IMAGE_ICON,size,size,0));
+        if(!icon) return 3;
+        DestroyIcon(icon);
+    }
+    if(!storeGameUrl(L"steam://rungameid/100") || !storeGameUrl(L"origin2://game/launch/?offerIds=TEST") ||
+       !storeGameUrl(L"com.epicgames.launcher://apps/Test?action=launch") ||
+       storeGameUrl(L"https://example.org/") || storeGameUrl(L"steam://settings")) return 4;
     if(springProgress(0)!=0 || springProgress(1)!=1 ||
        !(springProgress(.1)<springProgress(.5) && springProgress(.5)<1)) return 1;
     RECT before{-1920,0,0,1080},work{-1920,0,0,1032},after{400,-1200,2400,0};

@@ -53,7 +53,7 @@ class Overlay {
     float dockPitch_{},statusScale_{1};
     float widthDip_{}, heightDip_{};
     NowPlaying media_;
-    ComPtr<ID2D1Bitmap1> art_,mediaIcon_;
+    ComPtr<ID2D1Bitmap1> art_,mediaIcon_,launcherIcon_;
     std::optional<int> temperature_;
     int weatherCode_{};
     std::optional<RECT> anchor_;
@@ -62,7 +62,7 @@ class Overlay {
     std::wstring power_;
     std::wstring status_;
     HWND foreground_{};
-    bool dragging_{};
+    bool dragging_{}, suspended_{};
     bool bellHover_{}, unread_{};
     TrayOverflow overflow_;
     std::map<size_t,ComPtr<ID2D1Bitmap1>> trayImages_;
@@ -138,11 +138,16 @@ public:
     void pointer(POINT screen,bool keepDock,bool launcherOpen);
     void setDockAutoHide(bool enabled) {dockAutoHide_=enabled;}
     void raise();
+    void suspend(bool);
+    bool dismissible() const;
+    void dismissOutside(POINT,bool);
+    MenuAction dockPopupAt(POINT) const;
     std::optional<RECT> iconBounds(HWND source) const;
     HMONITOR display() const { return monitor_.handle; }
     bool volumePanel() const { return volume(); }
     bool notificationPanel() const { return notifications(); }
     bool trayPanel() const { return kind_==OverlayKind::tray; }
+    bool islandPanel() const {return island();}
     bool isDock() const { return kind_==OverlayKind::dock; }
     void fadeIn();
     HWND window() const { return hwnd_; }

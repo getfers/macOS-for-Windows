@@ -9,7 +9,7 @@ class Launcher {
         other, productivity, utilities, developer, games, entertainment, creativity, accessibility, reading, count
     };
     struct AppItem {
-        std::wstring name,path,searchName,appId,shortcut;
+        std::wstring name,path,searchName,appId,shortcut,iconPath;
         Category category;
         ComPtr<ID2D1Bitmap1> bitmap;
     };
@@ -28,12 +28,17 @@ class Launcher {
     UINT layoutDpi_{96};
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> root_;
-    Layer panel_;
+    Layer panel_,searchLayer_;
+    SIZE searchSize_{};
+    float searchLevel_{},searchFrom_{};
+    double searchStarted_{};
+    bool searchMoving_{},caret_{};
+    void drawSearch();
+    void setSearchActive(bool);
     std::vector<AppItem> items_;
     std::vector<size_t> visible_;
     std::array<std::vector<size_t>,static_cast<size_t>(Category::count)> groups_;
     std::wstring query_,launchError_;
-    ComPtr<ID2D1Bitmap1> fallbackIcon_;
     bool searchActive_{};
     size_t page_{};
     bool categoryView_{true};
@@ -80,6 +85,8 @@ public:
     void toggle(const Monitor&);
     void moveTo(const Monitor&);
     void hide();
+    bool categoryOpen() const {return visible() && category_.has_value();}
+    void dismissOutside(POINT);
     void prepare();
     void backdrop();
     bool visible() const {return IsWindowVisible(window_)!=FALSE;}

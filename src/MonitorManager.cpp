@@ -39,6 +39,22 @@ bool appBounds(HWND h,RECT& r) {
     return SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))) || GetWindowRect(h,&r);
 }
 }
+bool isBrowserWindow(HWND window) {
+    DWORD pid{};
+    GetWindowThreadProcessId(window,&pid);
+    if(!pid) return false;
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));
+    wchar_t image[32768];
+    DWORD size=ARRAYSIZE(image);
+    if(!process.value || !QueryFullProcessImageNameW(process.value,0,image,&size)) return false;
+    const auto name=std::wstring_view(image,size).substr(std::wstring_view(image,size).find_last_of(L'\\')+1);
+    constexpr std::wstring_view browsers[]{L"brave.exe",L"chrome.exe",L"msedge.exe",L"firefox.exe",
+        L"opera.exe",L"opera_gx.exe",L"browser.exe",L"yandex.exe",L"vivaldi.exe",L"librewolf.exe",
+        L"waterfox.exe",L"thorium.exe",L"chromium.exe",L"arc.exe",L"zen.exe"};
+    return std::any_of(std::begin(browsers),std::end(browsers),[&](auto browser){
+        return CompareStringOrdinal(name.data(),int(name.size()),browser.data(),int(browser.size()),TRUE)==CSTR_EQUAL;
+    });
+}
 bool maximizedAtTop(HWND h,const Monitor& m) {
     RECT bounds{};
     if(!appBounds(h,bounds) || MonitorFromWindow(h,MONITOR_DEFAULTTONULL)!=m.handle) return false;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(macOS-for-Windows VERSION 1.0.15 LANGUAGES CXX)
+project(macOS-for-Windows VERSION 1.0.16 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Configure on Windows with MSVC.")
 endif()
@@ -11,11 +11,15 @@ FetchContent_Declare(nlohmann_json
   GIT_TAG 9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03)
 FetchContent_MakeAvailable(nlohmann_json)
 enable_language(RC)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/app.ico)
 configure_file(src/Version.rc.in Version.rc @ONLY)
 add_executable(macOS-for-Windows WIN32
   src/main.cpp src/MonitorManager.cpp src/TaskbarController.cpp src/WindowTracker.cpp
-  src/Renderer.cpp src/Overlay.cpp src/Launcher.cpp src/Media.cpp src/Config.cpp
+  src/Renderer.cpp src/Overlay.cpp src/Launcher.cpp src/InstalledApps.cpp src/Media.cpp src/Config.cpp
   src/WindowAnimator.cpp src/Glass.cpp src/Weather.cpp src/TrayOverflow.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/Version.rc")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/Version.rc" PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico")
+target_include_directories(macOS-for-Windows PRIVATE src)
 target_compile_features(macOS-for-Windows PRIVATE cxx_std_20)
 target_compile_definitions(macOS-for-Windows PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
   _WIN32_WINNT=0x0A00 WINVER=0x0A00)
@@ -36,6 +40,8 @@ set(CPACK_PACKAGE_INSTALL_DIRECTORY "macOS-for-Windows")
 set(CPACK_PACKAGE_FILE_NAME "macOS-for-Windows-Setup")
 set(CPACK_NSIS_INSTALL_ROOT "$PROGRAMFILES64")
 set(CPACK_NSIS_DISPLAY_NAME "macOS-for-Windows")
+set(CPACK_NSIS_MUI_ICON "${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico")
+set(CPACK_NSIS_MUI_UNIICON "${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico")
 set(CPACK_NSIS_EXECUTABLES_DIRECTORY ".")
 set(CPACK_PACKAGE_EXECUTABLES "macOS-for-Windows" "macOS-for-Windows")
 set(CPACK_RESOURCE_FILE_LICENSE "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT")

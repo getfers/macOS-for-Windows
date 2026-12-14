@@ -83,6 +83,27 @@ void Renderer::text(const std::wstring& s,D2D1_RECT_F r,float size,D2D1_COLOR_F 
     brush->SetColor(color);
     dc->DrawText(s.data(),static_cast<UINT32>(s.size()),font.Get(),r,brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
+void Renderer::searchText(const std::wstring& value,D2D1_RECT_F bounds,D2D1_COLOR_F ink,bool caret) {
+    constexpr float size=14;
+    ComPtr<IDWriteTextFormat> font;
+    check(write_->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,size,L"",&font));
+    check(font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP));
+    ComPtr<IDWriteTextLayout> line;
+    check(write_->CreateTextLayout(value.data(),UINT32(value.size()),font.Get(),8192,bounds.bottom-bounds.top,&line));
+    DWRITE_TEXT_METRICS metrics{};
+    check(line->GetMetrics(&metrics));
+    const float y=(bounds.top+bounds.bottom-metrics.height)/2;
+    const float x=bounds.left-std::max(0.f,metrics.widthIncludingTrailingWhitespace-(bounds.right-bounds.left-3));
+    dc->PushAxisAlignedClip(bounds,D2D1_ANTIALIAS_MODE_ALIASED);
+    brush->SetColor(ink);
+    dc->DrawTextLayout({x,y},line.Get(),brush.Get());
+    if(caret) {
+        const float cx=x+metrics.widthIncludingTrailingWhitespace+1;
+        dc->DrawLine({cx,y+1},{cx,y+metrics.height-1},brush.Get(),1);
+    }
+    dc->PopAxisAlignedClip();
+}
 ComPtr<ID2D1Bitmap1> Renderer::bitmap(IWICBitmapSource* source,UINT limit) {
     UINT w{},h{};
     check(source->GetSize(&w,&h));
@@ -202,6 +223,7 @@ HICON Renderer::loadShellIcon(const std::wstring& path) {
     const auto required=ExpandEnvironmentStringsW(path.c_str(),expanded,ARRAYSIZE(expanded));
     if(!required || required>ARRAYSIZE(expanded)) return nullptr;
     const auto extension=fs::path(expanded).extension();
+    if(samePath(extension,L".ico")) return static_cast<HICON>(LoadImageW(nullptr,expanded,IMAGE_ICON,48,48,LR_LOADFROMFILE));
     if(samePath(extension,L".lnk")) {
         ComPtr<IShellLinkW> link;
         ComPtr<IPersistFile> file;

@@ -35,6 +35,7 @@ public:
     void paint(Layer&,int width,int height,UINT dpi,const std::function<void()>& paint);
     Layer layer(int width,int height,UINT dpi,const std::function<void()>& paint);
     void text(const std::wstring&,D2D1_RECT_F,float size,D2D1_COLOR_F,bool bold=false,bool centered=false,bool symbol=false);
+    void searchText(const std::wstring&,D2D1_RECT_F,D2D1_COLOR_F,bool caret);
     void rounded(D2D1_RECT_F,float radius,D2D1_COLOR_F,bool stroke=false);
     void icon(const Entry&,D2D1_RECT_F);
     static HICON loadShellIcon(const std::wstring&);

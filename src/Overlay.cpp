@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "Glass.h"
 #include "FrameClock.h"
+#include "Resource.h"
 
 
 #include <mmdeviceapi.h>
@@ -354,11 +355,10 @@ void Overlay::dock() {
         t.layer=gpu_.layer(px(iconSide,dpi),px(iconSide,dpi),dpi,[&]{
             if(i) gpu_.icon(apps_[i-1],rect(0,0,iconSide,iconSide));
             else {
-                const float unit=iconSide/side;
-                gpu_.rounded(rect(0,0,iconSide,iconSide),11*unit,color(.21f,.31f,.42f));
-                for(int y=0;y<2;++y) for(int x=0;x<2;++x)
-                    gpu_.rounded(rect((10+11.f*x)*unit,(10+11.f*y)*unit,(17+11.f*x)*unit,(17+11.f*y)*unit),
-                                 2*unit,color(.81f,.94f,1));
+                if(!launcherIcon_) launcherIcon_=gpu_.iconBitmap(static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+                    MAKEINTRESOURCEW(IDI_MACOS_FOR_WINDOWS),IMAGE_ICON,48,48,0)));
+                glassControl(gpu_,rect(0,0,iconSide,iconSide),11*iconSide/side);
+                if(launcherIcon_) gpu_.dc->DrawBitmap(launcherIcon_.Get(),rect(0,0,iconSide,iconSide));
             }
         });
         check(t.layer.visual->SetOffsetX(float(px(t.bounds.left,dpi))));
@@ -378,19 +378,16 @@ void Overlay::updateApps(const std::vector<Entry>& apps) {
     if (!same) dock();
 }
 void Overlay::visibility(HWND fg,bool launcherOpen) {
+    if(suspended_) return;
     if(isDock()) {
         RECT bounds{};
         dockCovered_=GetWindowRect(hwnd_,&bounds) && coversDock(fg,monitor_,bounds);
         if(fg!=foreground_ && fg) {foreground_=fg;dockStatus();}
         return;
     }
-    const bool hide=!launcherOpen && coversMonitor(fg,monitor_);
-    if(popup()) {
-        if(hide && IsWindowVisible(hwnd_)) ShowWindow(hwnd_,SW_HIDE);
-        return;
-    }
+    if(popup()) return;
     if(island()) {
-        const bool compact=!launcherOpen && maximizedAtTop(fg,monitor_);
+        const bool compact=!launcherOpen && maximizedAtTop(fg,monitor_) && isBrowserWindow(fg);
         if(compactMode_!=compact) {
             compactMode_=compact;
             KillTimer(hwnd_,7);hoverPending_=false;
@@ -405,10 +402,61 @@ void Overlay::visibility(HWND fg,bool launcherOpen) {
         if(!IsWindowVisible(hwnd_)) ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
     }
 }
+void Overlay::suspend(bool value) {
+    if(suspended_==value) return;
+    suspended_=value;
+    if(!value) return;
+    if(appMenu_) appMenu_->dismiss(false);
+    if(GetCapture()==hwnd_) ReleaseCapture();
+    ShowWindow(hwnd_,SW_HIDE);
+    inside_=false;
+    if(isDock()) {
+        dockMoving_=false;dockHidden_=true;edgeReveal_=false;dockOffset_=1;
+        check(root_->SetOffsetY(float(px(heightDip_,monitor_.dpi))));
+        hover(-10000,-10000);
+    }
+    if(volume()) {KillTimer(hwnd_,5);mixer_.clear();}
+    if(island()) {
+        KillTimer(hwnd_,6);KillTimer(hwnd_,7);hoverPending_=false;
+        islandOpen_=islandMoving_=islandPinned_=cover_=coverTransition_=false;
+        islandInput(compactMode_);
+        widthDip_=compactW;heightDip_=collapsedIslandHeight();
+        sizeIslandClip();position();region();islandContent();
+    }
+}
+bool Overlay::dismissible() const {
+    return ((popup() || (island() && islandOpen_)) && IsWindowVisible(hwnd_)) || (appMenu_ && appMenu_->open);
+}
+MenuAction Overlay::dockPopupAt(POINT screen) const {
+    if(!isDock() || !IsWindowVisible(hwnd_) || WindowFromPoint(screen)!=hwnd_) return {};
+    ScreenToClient(hwnd_,&screen);
+    const float y=screen.y*96.f/monitor_.dpi-heightDip_*dockOffset_;
+    const float control=dockControl(screen.x*96.f/monitor_.dpi);
+    if(y<heightDip_-dockH || control<6) return {};
+    if(control<41) return openTray;
+    if(control>=84 && control<111) return openVolume;
+    if(control>=155) return openNotifications;
+    return {};
+}
+void Overlay::dismissOutside(POINT screen,bool keepToggle) {
+    RECT bounds{};
+    if(island() && islandOpen_ && GetWindowRect(hwnd_,&bounds) && !PtInRect(&bounds,screen)) {
+        islandPinned_=false;
+        expandIsland(false);
+    }
+    if(appMenu_ && appMenu_->open && GetWindowRect(appMenu_->hwnd,&bounds) && !PtInRect(&bounds,screen))
+        appMenu_->dismiss(false);
+    if(!keepToggle && popup() && IsWindowVisible(hwnd_) && GetWindowRect(hwnd_,&bounds) && !PtInRect(&bounds,screen)) {
+        if(GetCapture()==hwnd_) ReleaseCapture();
+        ShowWindow(hwnd_,SW_HIDE);
+        if(volume()) {KillTimer(hwnd_,5);mixer_.clear();}
+    }
+}
 void Overlay::raise() {
     SetWindowPos(hwnd_,HWND_TOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
 }
 void Overlay::pointer(POINT screen,bool keepDock,bool launcherOpen) {
+    if(suspended_) return;
     if(isDock()) {
         const auto& bounds=monitor_.bounds;
         RECT dock{};
@@ -494,6 +542,7 @@ void Overlay::expandIsland(bool open,bool cover) {
     PostMessageW(actions_.host,msgRequestFrame,0,0);
 }
 bool Overlay::frame(double now) {
+    if(suspended_) return false;
     if(isDock()) return dockFrame(now);
     if(volume()) return mixerFrame(now);
     if(!islandMoving_) return islandControlsFrame(now);
