@@ -25,7 +25,7 @@ class WindowAnimator {
     ComPtr<IDCompositionTarget> screenTarget_;
     ComPtr<IDCompositionEffectGroup> screenOpacity_;
     Layer screen_;
-    RECT screenBounds_{};
+    RECT screenBounds_{},lastDamage_{};
     std::shared_ptr<Capture> pending_, worker_;
     std::optional<Funnel> funnel_;
     HWND savedSource_{};
@@ -49,7 +49,7 @@ class WindowAnimator {
         ComPtr<IDCompositionEffectGroup> fade;
         Layer ghost;
         int surfaceWidth{},surfaceHeight{};
-        ComPtr<IDCompositionDevice> device;
+        RECT lastPosition{};
         RECT from{}, to{}, monitorBounds{};
         SIZE sourceSize{};
         BYTE opacityFrom{}, opacityTo{};

@@ -84,7 +84,9 @@ class App {
     HPOWERNOTIFY power_{};
     HANDLE guardWait_{};
     HHOOK startHook_{}, mouseHook_{};
-    bool inFullscreen_{};
+    bool inFullscreen_{},animating_{};
+    ULONGLONG nextCapture_{};
+    unsigned idleCaptures_{};
     HWND fullscreenOverride_{};
     Config config_;
     std::vector<Monitor> layout_;
@@ -222,11 +224,13 @@ class App {
         if(layout_.empty()) {
             if(launcher_) launcher_->hide();
             overlays_.clear();
+            frames_->setSecondary(nullptr);
             glass_->connect(nullptr);
             return;
         }
         auto& m=layout_.front();
         glass_->connect(m.handle);
+        frames_->setSecondary(m.primary?nullptr:glass_->output());
         auto fg=GetForegroundWindow();
         if(!overlays_.empty()) {
             std::optional<RECT> dockBounds;
@@ -408,9 +412,15 @@ class App {
             if(!frames_) return 0;
             frames_->received();
             const double now=frameTime()+(w?0.:1.);
-            bool moving=animator_ && animator_->frame(now);
-            if(launcher_ && launcher_->frame(now)) moving=true;
-            for(auto& overlay:overlays_) if(overlay->frame(now)) moving=true;
+            // Wait for the next presentation concurrently with the work on this frame.
+            if(animating_ && w) frames_->request();
+            bool moving=false;
+            gpu_->batch([&]{
+                moving=animator_ && animator_->frame(now);
+                if(launcher_ && launcher_->frame(now)) moving=true;
+                for(auto& overlay:overlays_) if(overlay->frame(now)) moving=true;
+            });
+            animating_=moving;
             if(moving) frames_->request();
             return 0;
         }
@@ -436,12 +446,17 @@ class App {
                     screens();
             }
             if(w==8) updatePointer();
-            if(w==8 && glass_ && (launcherOpen() ||
-                std::any_of(overlays_.begin(),overlays_.end(),[](const auto& o){return IsWindowVisible(o->window());}))) {
-                glass_->poll();
-                for(auto& o:overlays_) o->backdrop();
-                if(launcher_) launcher_->backdrop();
-                gpu_->commit();
+            if(w==8 && glass_ && !inFullscreen_ && GetTickCount64()>=nextCapture_ &&
+               (launcherOpen() || std::any_of(overlays_.begin(),overlays_.end(),
+                [](const auto& o){return IsWindowVisible(o->window());}))) {
+                if(glass_->poll()) {
+                    idleCaptures_=0;
+                    gpu_->batch([&]{
+                        if(launcher_) launcher_->backdrop();
+                        for(auto& o:overlays_) o->backdrop();
+                    });
+                } else idleCaptures_=std::min(5u,idleCaptures_+1);
+                nextCapture_=GetTickCount64()+(idleCaptures_>=5?96:24);
             }
             return 0;
         case WM_TIMECHANGE:case WM_POWERBROADCAST:if (media_) clock();return TRUE;
@@ -557,6 +572,14 @@ int selfTest() {
        storeGameUrl(L"https://example.org/") || storeGameUrl(L"steam://settings")) return 4;
     if(springProgress(0)!=0 || springProgress(1)!=1 ||
        !(springProgress(.1)<springProgress(.5) && springProgress(.5)<1)) return 1;
+    // The same elapsed time must give the same response at different refresh rates.
+    for(int hz:{60,144,165}) {
+        double remaining=1;
+        for(int i=1;i<=hz/3;++i)
+            remaining*=1-frameResponse(1.+double(i)/hz,1.+double(i-1)/hz);
+        if(std::abs(remaining-std::exp(-22./3))>1.e-7) return 6;
+    }
+    if(frameResponse(1.,0.)!=0 || frameResponse(1.,2.)!=0) return 6;
     RECT before{-1920,0,0,1080},work{-1920,0,0,1032},after{400,-1200,2400,0};
     RECT actual=relocateWork(work,before,after),expected{400,-1200,2400,-48};
     RECT newToolbar{-1920,25,0,1080},merged=restoreInsets(newToolbar,before,work);

@@ -34,15 +34,20 @@ Layer Renderer::layer(int w,int h,UINT dpi,const std::function<void()>& paint) {
 }
 Layer Renderer::surface(int w,int h) {
     Layer layer;
+    layer.width=w;layer.height=h;
     check(comp->CreateVisual(&layer.visual));
     check(comp->CreateSurface(w,h,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED,&layer.surface));
     check(layer.visual->SetContent(layer.surface.Get()));
     return layer;
 }
-void Renderer::paint(Layer& layer,int w,int h,UINT dpi,const std::function<void()>& paint) {
+void Renderer::paint(Layer& layer,int w,int h,UINT dpi,const std::function<void()>& paint,const RECT* dirty) {
+    // The first BeginDraw must initialize the entire composition surface.
+    RECT update=dirty?*dirty:RECT{0,0,w,h};
+    if(!layer.initialized) update={0,0,layer.width,layer.height};
     ComPtr<IDXGISurface> surface;
     POINT offset{};
-    check(layer.surface->BeginDraw(nullptr,IID_PPV_ARGS(&surface),&offset));
+    check(layer.surface->BeginDraw(&update,IID_PPV_ARGS(&surface),&offset));
+    offset.x-=update.left;offset.y-=update.top;
     try {
         ComPtr<ID2D1Bitmap1> target;
         auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
@@ -52,7 +57,8 @@ void Renderer::paint(Layer& layer,int w,int h,UINT dpi,const std::function<void(
         dc->SetDpi(96,96);
         dc->SetTransform(D2D1::Matrix3x2F::Translation(float(offset.x),float(offset.y)));
         dc->BeginDraw();
-        dc->PushAxisAlignedClip(D2D1::RectF(0,0,float(w),float(h)),D2D1_ANTIALIAS_MODE_ALIASED);
+        dc->PushAxisAlignedClip(D2D1::RectF(float(update.left),float(update.top),
+            float(update.right),float(update.bottom)),D2D1_ANTIALIAS_MODE_ALIASED);
         dc->Clear(D2D1::ColorF(0,0,0,0));
         auto scale = dpi / 96.f;
         dc->SetTransform(D2D1::Matrix3x2F::Scale(scale,scale) *
@@ -63,7 +69,7 @@ void Renderer::paint(Layer& layer,int w,int h,UINT dpi,const std::function<void(
         check(dc->EndDraw());
         dc->SetTarget(nullptr);
     } catch (...) { dc->SetTarget(nullptr); layer.surface->EndDraw(); throw; }
-    check(layer.surface->EndDraw());
+    check(layer.surface->EndDraw());layer.initialized=true;
 }
 void Renderer::rounded(D2D1_RECT_F r,float radius,D2D1_COLOR_F c,bool stroke) {
     brush->SetColor(c);
@@ -85,19 +91,23 @@ void Renderer::text(const std::wstring& s,D2D1_RECT_F r,float size,D2D1_COLOR_F 
 }
 void Renderer::searchText(const std::wstring& value,D2D1_RECT_F bounds,D2D1_COLOR_F ink,bool caret) {
     constexpr float size=14;
-    ComPtr<IDWriteTextFormat> font;
-    check(write_->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL,size,L"",&font));
-    check(font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP));
-    ComPtr<IDWriteTextLayout> line;
-    check(write_->CreateTextLayout(value.data(),UINT32(value.size()),font.Get(),8192,bounds.bottom-bounds.top,&line));
-    DWRITE_TEXT_METRICS metrics{};
-    check(line->GetMetrics(&metrics));
+    if(!searchFont_) {
+        check(write_->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,size,L"",&searchFont_));
+        check(searchFont_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP));
+    }
+    if(!searchLine_ || searchQuery_!=value) {
+        searchLine_.Reset();
+        check(write_->CreateTextLayout(value.data(),UINT32(value.size()),searchFont_.Get(),8192,40,&searchLine_));
+        check(searchLine_->GetMetrics(&searchMetrics_));
+        searchQuery_=value;
+    }
+    const auto& metrics=searchMetrics_;
     const float y=(bounds.top+bounds.bottom-metrics.height)/2;
     const float x=bounds.left-std::max(0.f,metrics.widthIncludingTrailingWhitespace-(bounds.right-bounds.left-3));
     dc->PushAxisAlignedClip(bounds,D2D1_ANTIALIAS_MODE_ALIASED);
     brush->SetColor(ink);
-    dc->DrawTextLayout({x,y},line.Get(),brush.Get());
+    dc->DrawTextLayout({x,y},searchLine_.Get(),brush.Get());
     if(caret) {
         const float cx=x+metrics.widthIncludingTrailingWhitespace+1;
         dc->DrawLine({cx,y+1},{cx,y+metrics.height-1},brush.Get(),1);
@@ -251,14 +261,30 @@ HICON Renderer::loadShellIcon(const std::wstring& path) {
     if(!icon && (samePath(extension,L".exe") || samePath(extension,L".dll"))) icon=extractIcon(expanded);
     return icon;
 }
-void Renderer::shellIcon(const std::wstring& path,D2D1_RECT_F bounds) {
+ComPtr<ID2D1Bitmap1> Renderer::cachedShellIcon(const std::wstring& path) {
     if(shellIcons_.size()>=96 && !shellIcons_.contains(path)) shellIcons_.clear();
     auto [it,inserted]=shellIcons_.try_emplace(path);
     if(inserted) {
         it->second=iconBitmap(loadShellIcon(path));
-        if(!it->second) {shellIcons_.erase(it);return;}
+        if(!it->second) {shellIcons_.erase(it);return {};}
     }
-    if(it->second) dc->DrawBitmap(it->second.Get(),bounds,1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    return it->second;
+}
+void Renderer::shellIcon(const std::wstring& path,D2D1_RECT_F bounds) {
+    if(auto icon=cachedShellIcon(path)) dc->DrawBitmap(icon.Get(),bounds,1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+}
+void Renderer::reveal(IDCompositionVisual* visual,float from,float to) {
+    // One compositor animation, independent of the UI thread after Commit.
+    ComPtr<IDCompositionEffectGroup> effect;
+    ComPtr<IDCompositionAnimation> alpha;
+    check(comp->CreateEffectGroup(&effect));
+    check(comp->CreateAnimation(&alpha));
+    constexpr float speed=float(1./fadeSeconds);
+    const float rate=(to-from)*speed;
+    check(alpha->AddCubic(0,from,3*rate,-3*rate*speed,rate*speed*speed));
+    check(alpha->End(fadeSeconds,to));
+    check(effect->SetOpacity(alpha.Get()));
+    check(visual->SetEffect(effect.Get()));
 }
 void Renderer::animate(IDCompositionScaleTransform* scale,Spring& spring,float target,Axis axis) {
     if (std::abs(spring.goal-target)<.001f) return;

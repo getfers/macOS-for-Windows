@@ -11,13 +11,12 @@ struct Actions {
     std::function<void(MediaCommand)> media;
     std::function<void(int)> setVolume;
 };
-enum MenuAction : UINT { openConfig = 100, reloadConfig, exitApp, openLauncher, openVolume, openNotifications, systemNotifications, openTray, toggleDockAutoHide };
+enum MenuAction : UINT { openConfig = 100, reloadConfig, exitApp, openLauncher, openVolume, openNotifications, systemNotifications, openTray, toggleDockAutoHide, toggleStartup };
 enum class OverlayKind { dock, island, volume, notifications, tray };
 class Overlay {
     Renderer& gpu_;
     Glass& glass_;
     GlassPanel pane_;
-    PanelShadow shadow_;
     Actions actions_;
     Monitor monitor_;
     OverlayKind kind_;
@@ -68,7 +67,22 @@ class Overlay {
     std::wstring status_;
     HWND foreground_{};
     bool dragging_{}, suspended_{};
-    bool bellHover_{}, unread_{};
+    struct DockGlyph {
+        Layer layer;
+        ComPtr<IDCompositionScaleTransform> scale;
+        ComPtr<IDCompositionEffectGroup> light;
+        Spring spring;
+    };
+    std::array<DockGlyph,3> glyphs_;
+    int hoveredGlyph_{-1},pressedGlyph_{-1};
+    int glyphAt(float x,float y) const;
+    void glyphFeedback(int hovered,int pressed);
+    void presentPopup();
+    void fadePopup(bool closing);
+    bool closing_{};
+    float fadeFrom_{};
+    double fadeStart_{};
+    bool unread_{};
     TrayOverflow overflow_;
     std::map<size_t,ComPtr<ID2D1Bitmap1>> trayImages_;
     size_t trayPage_{};

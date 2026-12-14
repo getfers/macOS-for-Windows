@@ -9,6 +9,8 @@
 struct Layer {
     ComPtr<IDCompositionVisual> visual;
     ComPtr<IDCompositionSurface> surface;
+    int width{},height{};
+    bool initialized{};
 };
 struct Spring {
     using Clock = std::chrono::steady_clock;
@@ -20,6 +22,11 @@ class Renderer {
     ComPtr<ID3D11Device> gpu_;
     ComPtr<ID2D1Device> device_;
     ComPtr<IDWriteFactory> write_;
+    ComPtr<IDWriteTextFormat> searchFont_;
+    ComPtr<IDWriteTextLayout> searchLine_;
+    std::wstring searchQuery_;
+    DWRITE_TEXT_METRICS searchMetrics_{};
+    bool deferring_{},changed_{};
     ComPtr<IWICImagingFactory> wic_;
     std::map<std::wstring,ComPtr<ID2D1Bitmap1>> icons_;
     std::map<std::wstring,ComPtr<ID2D1Bitmap1>> shellIcons_;
@@ -32,7 +39,7 @@ public:
     Renderer();
     ID3D11Device* gpu() const {return gpu_.Get();}
     Layer surface(int width,int height);
-    void paint(Layer&,int width,int height,UINT dpi,const std::function<void()>& paint);
+    void paint(Layer&,int width,int height,UINT dpi,const std::function<void()>& paint,const RECT* dirty=nullptr);
     Layer layer(int width,int height,UINT dpi,const std::function<void()>& paint);
     void text(const std::wstring&,D2D1_RECT_F,float size,D2D1_COLOR_F,bool bold=false,bool centered=false,bool symbol=false);
     void searchText(const std::wstring&,D2D1_RECT_F,D2D1_COLOR_F,bool caret);
@@ -46,5 +53,19 @@ public:
     enum Axis { both, horizontal, vertical };
     void animate(IDCompositionScaleTransform*,Spring&,float target,Axis axis=both);
     void releaseScratch();
-    void commit(){check(comp->Commit());}
+    ComPtr<ID2D1Bitmap1> cachedShellIcon(const std::wstring&);
+    static constexpr double fadeSeconds=.14;
+    void reveal(IDCompositionVisual* visual,float from=0,float to=1);
+    void commit() {
+        if(deferring_) changed_=true;
+        else check(comp->Commit());
+    }
+    void batch(auto&& render) {
+        if(deferring_) {render();return;}
+        deferring_=true;changed_=false;
+        try {render();}
+        catch (...) {deferring_=false;throw;}
+        deferring_=false;
+        if(changed_) commit();
+    }
 };

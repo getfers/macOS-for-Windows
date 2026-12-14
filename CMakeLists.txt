@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(macOS-for-Windows VERSION 1.0.17 LANGUAGES CXX)
+project(macOS-for-Windows VERSION 1.0.18 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Configure on Windows with MSVC.")
 endif()
@@ -31,6 +31,13 @@ target_link_options(macOS-for-Windows PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:d2
   /DELAYLOAD:dcomp.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:shell32.dll /DELAYLOAD:winhttp.dll)
 install(TARGETS macOS-for-Windows RUNTIME DESTINATION ".")
 enable_testing()
+add_executable(StartupChecks tests/Startup.cpp)
+target_include_directories(StartupChecks PRIVATE src)
+target_compile_features(StartupChecks PRIVATE cxx_std_20)
+target_compile_definitions(StartupChecks PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(StartupChecks PRIVATE /W4 /EHsc /permissive- /utf-8)
+target_link_libraries(StartupChecks PRIVATE advapi32 ole32)
+add_test(NAME StartupChecks COMMAND StartupChecks)
 add_test(NAME NativeChecks COMMAND macOS-for-Windows --self-test)
 set(CPACK_GENERATOR NSIS)
 set(CPACK_VERBATIM_VARIABLES TRUE)
@@ -46,9 +53,9 @@ set(CPACK_NSIS_EXECUTABLES_DIRECTORY ".")
 set(CPACK_PACKAGE_EXECUTABLES "macOS-for-Windows" "macOS-for-Windows")
 set(CPACK_RESOURCE_FILE_LICENSE "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT")
 set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS [=[
-  MessageBox MB_YESNO|MB_DEFBUTTON2 "Запускать macOS-for-Windows при входе в Windows для всех пользователей?" /SD IDNO IDNO skipStartup
+  MessageBox MB_YESNO|MB_DEFBUTTON2 "Запускать macOS-for-Windows при входе в Windows для текущего пользователя?" /SD IDNO IDNO skipStartup
   SetRegView 64
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows" '"$INSTDIR\macOS-for-Windows.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows" '"$INSTDIR\macOS-for-Windows.exe"'
   SetRegView lastused
   skipStartup:
 ]=])
@@ -61,6 +68,11 @@ set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS [=[
     MessageBox MB_ICONSTOP "Перед удалением закройте macOS-for-Windows." /SD IDOK
     Abort
   SetRegView 64
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows"
+  StrCmp $0 '"$INSTDIR\macOS-for-Windows.exe"' 0 +2
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows"
+  ReadRegStr $0 HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows"
+  StrCmp $0 '"$INSTDIR\macOS-for-Windows.exe"' 0 +2
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "macOS-for-Windows"
   SetRegView lastused
 ]=])

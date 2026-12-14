@@ -258,8 +258,14 @@ void Launcher::prepare() {
             if(tile.icon) app.bitmap=renderer_.iconBitmap(CopyIcon(static_cast<HICON>(tile.icon.get())));
             return app;
         };
+        auto previous=std::move(pinned_);
         pinned_.clear();recent_.clear();details_.clear();
-        for(const auto& item:home->pins) pinned_.push_back(convert(item));
+        for(const auto& item:home->pins) {
+            const auto cached=std::find_if(previous.begin(),previous.end(),[&](const auto& app){
+                return app.path==item.path && app.name==item.name && app.bitmap;
+            });
+            pinned_.push_back(cached==previous.end()?convert(item):std::move(*cached));
+        }
         for(const auto& [app,tick]:opened_) {
             if(GetTickCount64()-tick>3600000) continue;
             recent_.push_back(app);
@@ -279,7 +285,7 @@ void Launcher::prepare() {
     const auto end=visible_.begin()+std::min((page_+1)*capacity,visible_.size());
     for(auto& [index,icon]:icons) {
         items_[index].bitmap=renderer_.iconBitmap(CopyIcon(static_cast<HICON>(icon.get())));
-        redraw=redraw || showingCategories() || std::find(start,end,index)!=end;
+        redraw=redraw || (!showingHome() && (showingCategories() || std::find(start,end,index)!=end));
     }
     if(visible() && redraw) draw();
 }
@@ -306,7 +312,7 @@ void Launcher::toggle(const Monitor& monitor) {
     query_.clear();launchError_.clear();category_.reset();page_=0;
     KillTimer(window_,1);searchActive_=searchMoving_=caret_=false;searchLevel_=0;
     place(monitor);
-    draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);
+    renderer_.batch([&]{draw();fade(IsWindowVisible(window_)?opacity_:0.f,1);});
     ShowWindow(window_,SW_SHOWNOACTIVATE);
     focusWindow();
     PostMessageW(host_,msgWindows,0,0);
@@ -633,7 +639,7 @@ bool Launcher::frame(double now) {
     return moving_ || searchMoving_;
 }
 void Launcher::backdrop() {
-    if(visible()) glass_.render(pane_,window_,root_.Get(),0);
+    if(visible() && glass_.render(pane_,window_,root_.Get(),0)) renderer_.commit();
 }
 void Launcher::hide() {
     if (!window_) return;
@@ -652,7 +658,7 @@ void Launcher::hide() {
     if(pane_.layer.visual) {
         root_->SetContent(nullptr);
         pane_={};
-        renderer_.comp->Commit();
+        renderer_.commit();
     }
 }
 void Launcher::dismissOutside(POINT pt) {

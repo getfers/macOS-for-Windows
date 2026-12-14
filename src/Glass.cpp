@@ -52,10 +52,7 @@ float4 lens(float4 pixel : SV_Position) : SV_Target {
     float2 ray=p+bend*refracted.xy*(32.*depth/max(.2,-refracted.z));
     float3 frost=soft(horizontal,ray,float2(0,1),false);
     float3 sharp=desktop.SampleLevel(linearClamp,uv(ray),0).rgb;
-    float3 base=lerp(sharp,frost,frostAmount);
-    float light=dot(base,float3(.2126,.7152,.0722));
-    float tint=lerp(.18,.62,smoothstep(.15,.83,light));
-    float3 color=lerp(base,float3(18,20,26)/255.,tint);
+    float3 color=lerp(lerp(sharp,frost,frostAmount),1,.06);
     return float4(color,1);
 }
 )hlsl";
@@ -77,48 +74,6 @@ bool excludeFromCapture(HWND window) {
     return SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE)!=FALSE;
 }
 
-PanelShadow::~PanelShadow() {
-    target_.Reset();
-    if(window_) DestroyWindow(window_);
-}
-void PanelShadow::hide() {
-    if(window_ && IsWindowVisible(window_)) ShowWindow(window_,SW_HIDE);
-}
-void PanelShadow::place(Renderer& gpu,HWND panel,int radius) {
-    RECT bounds{};
-    if(!IsWindowVisible(panel) || !GetWindowRect(panel,&bounds)) {hide();return;}
-    const int w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
-    if(w<2 || h<2) return;
-    if(!window_) {
-        window_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_TOOLWINDOW|
-            WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP,L"STATIC",L"",WS_POPUP,
-            0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
-        if(!window_) return;
-        excludeFromCapture(window_);
-        SetLayeredWindowAttributes(window_,0,255,LWA_ALPHA);
-        check(gpu.comp->CreateTargetForHwnd(window_,TRUE,&target_));
-    }
-    const int pad=px(10,GetDpiForWindow(panel));
-    const int width=w+2*pad,height=h+2*pad;
-    if(width!=width_ || height!=height_ || radius!=radius_) {
-        layer_=gpu.layer(width,height,96,[&]{
-            for(int i=0;i<pad;++i) {
-                const float spread=float(i),a=1.f-spread/pad;
-                const float start=pad-spread;
-                gpu.rounded({start,start,width-start,height-start},radius+spread,
-                            D2D1::ColorF(0,0,0,.68f*a/pad));
-            }
-        });
-        check(target_->SetRoot(layer_.visual.Get()));
-        width_=width;height_=height;radius_=radius;
-    }
-    const int x=bounds.left-pad,y=bounds.top-pad+pad/4;
-    RECT old{};
-    if(!IsWindowVisible(window_) || !GetWindowRect(window_,&old) || old.left!=x || old.top!=y ||
-       old.right!=x+width || old.bottom!=y+height || GetWindow(panel,GW_HWNDNEXT)!=window_)
-        SetWindowPos(window_,panel,x,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW|SWP_NOOWNERZORDER);
-}
-
 Glass::Glass(Renderer& gpu):gpu_(gpu) {
     gpu_.gpu()->GetImmediateContext(&immediate_);
     check(gpu_.gpu()->CreateDeferredContext(0,&context_));
@@ -138,10 +93,10 @@ Glass::Glass(Renderer& gpu):gpu_(gpu) {
 }
 
 void Glass::connect(HMONITOR monitor) {
-    display_=monitor;
+    display_=monitor;output_.Reset();
     retryAt_=GetTickCount64()+1000;
     capture_.Reset();desktop_.Reset();source_.Reset();blurred_.Reset();blurSource_.Reset();blurTarget_.Reset();
-    hasDesktop_=blurredReady_=false;++generation_;
+    hasDesktop_=false;blurredRect_={};++generation_;
     ComPtr<IDXGIDevice> device;
     ComPtr<IDXGIAdapter> adapter;
     check(gpu_.gpu()->QueryInterface(IID_PPV_ARGS(&device)));
@@ -151,6 +106,7 @@ void Glass::connect(HMONITOR monitor) {
         if(adapter->EnumOutputs(i,&out)!=S_OK) return;
         DXGI_OUTPUT_DESC bounds{};
         if(FAILED(out->GetDesc(&bounds)) || bounds.Monitor!=monitor) continue;
+        output_=out;
         monitor_=bounds.DesktopCoordinates;
         rotation_=bounds.Rotation;
         ComPtr<IDXGIOutput1> output;
@@ -208,13 +164,19 @@ bool Glass::poll() {
         check(gpu_.gpu()->CreateShaderResourceView(blurred_.Get(),nullptr,&blurSource_));
         check(gpu_.gpu()->CreateRenderTargetView(blurred_.Get(),nullptr,&blurTarget_));
     }
-    immediate_->CopyResource(desktop_.Get(),frameTexture.Get());
-    hasDesktop_=true;blurredReady_=false;++generation_;
+    RECT copy{};
+    if(hasDesktop_ && rotation_==DXGI_MODE_ROTATION_IDENTITY &&
+       IntersectRect(&copy,&monitor_,&dirty_) && !EqualRect(&copy,&monitor_)) {
+        OffsetRect(&copy,-monitor_.left,-monitor_.top);
+        const D3D11_BOX area{UINT(copy.left),UINT(copy.top),0,UINT(copy.right),UINT(copy.bottom),1};
+        immediate_->CopySubresourceRegion(desktop_.Get(),0,area.left,area.top,0,frameTexture.Get(),0,&area);
+    } else immediate_->CopyResource(desktop_.Get(),frameTexture.Get());
+    hasDesktop_=true;blurredRect_={};++generation_;
     return true;
 }
 
-void Glass::draw(ID3D11RenderTargetView* target,ID3D11PixelShader* pixel,int w,int h) {
-    const D3D11_VIEWPORT viewport{0,0,float(w),float(h),0,1};
+void Glass::draw(ID3D11RenderTargetView* target,ID3D11PixelShader* pixel,int w,int h,int x,int y) {
+    const D3D11_VIEWPORT viewport{float(x),float(y),float(w),float(h),0,1};
     context_->RSSetViewports(1,&viewport);
     context_->RSSetState(nullptr);
     context_->OMSetBlendState(nullptr,nullptr,0xffffffff);
@@ -236,26 +198,30 @@ void Glass::draw(ID3D11RenderTargetView* target,ID3D11PixelShader* pixel,int w,i
     immediate_->ExecuteCommandList(commands.Get(),TRUE);
 }
 
-void Glass::render(GlassPanel& panel,HWND window,IDCompositionVisual* root,float radius) {
+bool Glass::render(GlassPanel& panel,HWND window,IDCompositionVisual* root,float radius,SIZE reserve) {
     RECT r{};
-    if(!GetWindowRect(window,&r)) return;
+    if(!GetWindowRect(window,&r)) return false;
     const int w=r.right-r.left,h=r.bottom-r.top;
-    if(w<2 || h<2) return;
-    if(EqualRect(&panel.bounds,&r)) {
-        if(panel.generation==generation_) return;
+    if(w<2 || h<2) return false;
+    radius=std::min({radius,w*.5f,h*.5f});
+    const bool geometryChanged=panel.radius!=radius || w!=panel.bounds.right-panel.bounds.left ||
+                               h!=panel.bounds.bottom-panel.bounds.top;
+    if(!geometryChanged && EqualRect(&panel.bounds,&r)) {
+        if(panel.generation==generation_) return false;
         if(hasDesktop_ && panel.bitmap && panel.generation+1==generation_) {
             RECT sample=r,overlap{};
             InflateRect(&sample,32,32);
-            if(!IntersectRect(&overlap,&sample,&dirty_)) {panel.generation=generation_;return;}
+            if(!IntersectRect(&overlap,&sample,&dirty_)) {panel.generation=generation_;return false;}
         }
     }
-    if(!panel.layer.visual || w!=panel.bounds.right-panel.bounds.left || h!=panel.bounds.bottom-panel.bounds.top) {
+    const int capacityW=std::max(w,int(reserve.cx)),capacityH=std::max(h,int(reserve.cy));
+    if(!panel.layer.visual || capacityW!=panel.layer.width || capacityH!=panel.layer.height) {
         panel={};
-        panel.layer=gpu_.surface(w,h);
-        // The root's surface is behind all of its children by construction.
-        // A child inserted with FALSE and a null sibling instead covers the UI.
+        panel.layer=gpu_.surface(capacityW,capacityH);
         check(root->SetContent(panel.layer.surface.Get()));
     }
+    if(geometryChanged) {panel.mask.Reset();panel.shine.Reset();}
+    panel.radius=radius;
     panel.bounds=r;panel.generation=generation_;
     DWORD affinity{};
     const bool live=available() && GetWindowDisplayAffinity(window,&affinity) && affinity==WDA_EXCLUDEFROMCAPTURE;
@@ -263,12 +229,18 @@ void Glass::render(GlassPanel& panel,HWND window,IDCompositionVisual* root,float
         Parameters p{float(monitor_.right-monitor_.left),float(monitor_.bottom-monitor_.top),
             float(r.left-monitor_.left),float(r.top-monitor_.top),float(w),float(h),radius,float(rotation_)};
         immediate_->UpdateSubresource(constants_.Get(),0,nullptr,&p,0,0);
-        if(!blurredReady_) {
-            draw(blurTarget_.Get(),blur_.Get(),int(p.width),int(p.height));
-            blurredReady_=true;
+        // Only blur the sample footprint, padded for both kernels and refraction.
+        // SV_Position stays in monitor coordinates in the smaller viewport.
+        RECT area=r,clip{},cached{};
+        InflateRect(&area,32,32);
+        if(!IntersectRect(&clip,&area,&monitor_)) return false;
+        if(!IntersectRect(&cached,&blurredRect_,&clip) || !EqualRect(&cached,&clip)) {
+            draw(blurTarget_.Get(),blur_.Get(),clip.right-clip.left,clip.bottom-clip.top,
+                 clip.left-monitor_.left,clip.top-monitor_.top);
+            blurredRect_=clip;
         }
         if(!panel.texture) {
-            D3D11_TEXTURE2D_DESC desc{UINT(w),UINT(h),1,1,DXGI_FORMAT_B8G8R8A8_UNORM,{1,0},
+            D3D11_TEXTURE2D_DESC desc{UINT(capacityW),UINT(capacityH),1,1,DXGI_FORMAT_B8G8R8A8_UNORM,{1,0},
                                      D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,0,0};
             check(gpu_.gpu()->CreateTexture2D(&desc,nullptr,&panel.texture));
             check(gpu_.gpu()->CreateRenderTargetView(panel.texture.Get(),nullptr,&panel.target));
@@ -283,35 +255,38 @@ void Glass::render(GlassPanel& panel,HWND window,IDCompositionVisual* root,float
     }
     gpu_.paint(panel.layer,w,h,96,[&] {
         const auto bounds=D2D1::RectF(0,0,float(w),float(h));
-        radius=std::min({radius,w*.5f,h*.5f});
-        ComPtr<ID2D1Factory> factory;
-        gpu_.dc->GetFactory(&factory);
-        ComPtr<ID2D1RoundedRectangleGeometry> mask;
-        check(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(bounds,radius,radius),&mask));
+        auto& mask=panel.mask;
+        if(!mask) {
+            ComPtr<ID2D1Factory> factory;
+            gpu_.dc->GetFactory(&factory);
+            check(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(bounds,radius,radius),&mask));
+        }
         if(live) {
             gpu_.dc->PushLayer(D2D1::LayerParameters1(bounds,mask.Get()),nullptr);
-            gpu_.dc->DrawBitmap(panel.bitmap.Get(),bounds);
+            gpu_.dc->DrawBitmap(panel.bitmap.Get(),bounds,1,D2D1_INTERPOLATION_MODE_LINEAR,bounds);
             gpu_.dc->PopLayer();
         } else {
             gpu_.brush->SetColor(D2D1::ColorF(.10f,.13f,.19f,.86f));
             gpu_.dc->FillGeometry(mask.Get(),gpu_.brush.Get());
         }
-        constexpr float rim=1.f;
+        constexpr float rim=1.2f;
         if(radius==0) {
-            gpu_.brush->SetColor(D2D1::ColorF(.045f,.06f,.095f,.34f));
+            gpu_.brush->SetColor(D2D1::ColorF(.045f,.06f,.095f,.52f));
             gpu_.dc->FillRectangle(bounds,gpu_.brush.Get());
             return;
         }
         const float span=std::min(.15f,radius*1.6f/w);
         const D2D1_GRADIENT_STOP stops[]{{0,D2D1::ColorF(1,1,1,.65f)},{span,D2D1::ColorF(1,1,1,.12f)},
             {1-span,D2D1::ColorF(1,1,1,.12f)},{1,D2D1::ColorF(1,1,1,.65f)}};
-        ComPtr<ID2D1GradientStopCollection> colors;
-        ComPtr<ID2D1LinearGradientBrush> shine;
-        check(gpu_.dc->CreateGradientStopCollection(stops,ARRAYSIZE(stops),&colors));
-        check(gpu_.dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0,0},{float(w),0}),colors.Get(),&shine));
-        gpu_.rounded({.5f,.5f,w-.5f,h-.5f},radius-.5f,D2D1::ColorF(.015f,.02f,.04f,.63f),true);
-        gpu_.dc->DrawRoundedRectangle(D2D1::RoundedRect({1.5f,1.5f,w-1.5f,h-1.5f},radius-1.5f,radius-1.5f),shine.Get(),rim);
+        auto& shine=panel.shine;
+        if(!shine) {
+            ComPtr<ID2D1GradientStopCollection> colors;
+            check(gpu_.dc->CreateGradientStopCollection(stops,ARRAYSIZE(stops),&colors));
+            check(gpu_.dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0,0},{float(w),0}),colors.Get(),&shine));
+        }
+        gpu_.dc->DrawRoundedRectangle(D2D1::RoundedRect({rim/2,rim/2,w-rim/2,h-rim/2},radius-rim/2,radius-rim/2),shine.Get(),rim);
     });
+    return true;
 }
 
 LRESULT glassHitTest(HWND window,LPARAM pt,float radiusDip) {

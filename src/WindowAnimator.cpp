@@ -51,14 +51,14 @@ void WindowAnimator::close(HWND source,RECT bounds,Renderer& gpu) {
     t->from=t->to=bounds;
     InflateRect(&t->to,-int(std::lround(width*.04)),-int(std::lround(height*.04)));
     t->opacityFrom=255;t->opacityTo=0;t->milliseconds=160;t->start=frameTime();
-    t->device=gpu.comp;t->surfaceWidth=w;t->surfaceHeight=h;
+    t->surfaceWidth=w;t->surfaceHeight=h;
     active_.insert_or_assign(source,std::move(t));
     frame(frameTime());
     PostMessageW(host_,msgRequestFrame,0,0);
 }
 bool WindowAnimator::frame(double now) {
     completeCapture(now);
-    if(funnel_) drawFunnel(now);
+    if(funnel_ && now>funnel_->started) drawFunnel(now);
     std::erase_if(active_,[&](const auto& pair){
         const auto& t=*pair.second;
         double f=1000*(now-t.start)/t.milliseconds;
@@ -84,10 +84,13 @@ bool WindowAnimator::frame(double now) {
             check(t.fade->SetOpacity(properties.opacity/255.f));
             check(t.ghost.visual->SetTransform(D2D1::Matrix3x2F::Scale(
                 properties.rcDestination.right/float(t.surfaceWidth),properties.rcDestination.bottom/float(t.surfaceHeight))));
-            check(t.device->Commit());
+            gpu_.commit();
         }
-        SetWindowPos(t.window,HWND_TOPMOST,clipped.left,clipped.top,properties.rcDestination.right,
-                     properties.rcDestination.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        if(!EqualRect(&clipped,&t.lastPosition)) {
+            SetWindowPos(t.window,HWND_TOPMOST,clipped.left,clipped.top,properties.rcDestination.right,
+                         properties.rcDestination.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+            pair.second->lastPosition=clipped;
+        }
         return false;
     });
     return !active_.empty() || pending_ || funnel_;
@@ -126,7 +129,7 @@ bool WindowAnimator::ensureOverlay(RECT bounds) {
     check(gpu_.comp->CreateEffectGroup(&screenOpacity_));
     check(screen_.visual->SetEffect(screenOpacity_.Get()));
     check(screenTarget_->SetRoot(screen_.visual.Get()));
-    screenBounds_=bounds;
+    screenBounds_=bounds;lastDamage_={};
     return true;
 }
 
@@ -233,22 +236,31 @@ void WindowAnimator::drawFunnel(double now) {
     const auto smooth=[](float x){x=std::clamp(x,0.f,1.f);return x*x*(3-2*x);};
     constexpr int bands=50;
     struct Edge {float left,right,y;};
+    const float slide=smooth((t-.13f)/.87f);
+    const float topY=std::lerp(float(a.normal.top),float(a.icon.top),slide);
+    const float bottomY=std::lerp(float(a.normal.bottom),float(a.icon.bottom),smooth(t/.79f));
     auto row=[&](float v) -> Edge {
         const float widthPhase=smooth((t-.35f*(1-v))/.65f);
-        const float slide=smooth((t-.13f)/.87f);
-        const float top=std::lerp(float(a.normal.top),float(a.icon.top),slide);
-        const float bottom=std::lerp(float(a.normal.bottom),float(a.icon.bottom),smooth(t/.79f));
         return {std::lerp(float(a.normal.left),float(a.icon.left),widthPhase)-a.monitor.left,
                 std::lerp(float(a.normal.right),float(a.icon.right),widthPhase)-a.monitor.left,
-                std::lerp(top,bottom,v)-a.monitor.top};
+                std::lerp(topY,bottomY,v)-a.monitor.top};
     };
+    // Each side interpolates monotonically. Clear both the previous silhouette
+    // and this one so the shrinking tail cannot leave pixels on the surface.
+    const auto first=row(0),last=row(1);
+    RECT dirty{},clipped{},screen{0,0,screen_.width,screen_.height};
+    RECT extent{LONG(std::floor(std::min(first.left,last.left)))-2,LONG(std::floor(first.y))-2,
+                LONG(std::ceil(std::max(first.right,last.right)))+2,LONG(std::ceil(last.y))+2};
+    IntersectRect(&clipped,&extent,&screen);
+    UnionRect(&dirty,&clipped,&lastDamage_);
+    lastDamage_=clipped;
+    if(IsRectEmpty(&dirty)) return;
     auto size=a.bitmap->GetSize();
     check(screenOpacity_->SetOpacity(1.f-.35f*t));
     gpu_.paint(screen_,a.monitor.right-a.monitor.left,a.monitor.bottom-a.monitor.top,96,[&]{
-        // Renderer::paint clears the entire animation surface to transparent.
         // Extend interior strips into their neighbours without sampling past
         // the snapshot. Group opacity is applied after compositing the strips.
-        const float totalHeight=row(1).y-row(0).y;
+        const float totalHeight=last.y-first.y;
         const float overlap=std::min(.24f/bands,.25f/std::max(totalHeight,1.f));
         for(int i=0;i<bands;++i) {
             const float top=std::max(0.f,i/float(bands)-overlap);
@@ -265,7 +277,7 @@ void WindowAnimator::drawFunnel(double now) {
             const auto src=D2D1::RectF(0,size.height*top,size.width,size.height*bottom);
             gpu_.dc->DrawBitmap(a.bitmap.Get(),&dest,1.f,D2D1_INTERPOLATION_MODE_LINEAR,&src,&map);
         }
-    });
+    },&dirty);
     gpu_.commit();
-    SetWindowPos(animation_,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    if(!IsWindowVisible(animation_)) SetWindowPos(animation_,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }

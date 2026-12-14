@@ -53,6 +53,7 @@ public static class ShellSnapshot {
             while((h=FindWindowExW(IntPtr.Zero,h,cls,null))!=IntPtr.Zero) ShowWindow(h,8);
         }
     }
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(Point pt);
     public static void ClickDockLauncher(int pid) {
         IntPtr h=IntPtr.Zero;
         while((h=FindWindowExW(IntPtr.Zero,h,"macOS-for-Windows.Overlay","Панель приложений"))!=IntPtr.Zero) {
@@ -65,6 +66,10 @@ public static class ShellSnapshot {
                 }
                 Rect bounds;
                 if(IsWindowVisible(h) && GetWindowRect(h,out bounds) && SetCursorPos(bounds.L+(int)(25*GetDpiForWindow(h)/96),bounds.B-(int)(28*GetDpiForWindow(h)/96))) {
+                    System.Threading.Thread.Sleep(60);
+                    Point p=Cursor();
+                    if(WindowFromPoint(p)!=h || Math.Abs(p.X-bounds.L-25*GetDpiForWindow(h)/96)>2)
+                        throw new Exception("Launcher click would miss the Dock.");
                     mouse_event(2,0,0,0,UIntPtr.Zero);
                     mouse_event(4,0,0,0,UIntPtr.Zero);
                     return;
@@ -213,12 +218,22 @@ public static class ShellSnapshot {
         try {
             Rect box;GetWindowRect(hwnd,out box);
             uint dpi=GetDpiForWindow(hwnd);
-            int point=((int)(13*dpi/96)<<16)|(box.R-box.L-(int)(18*dpi/96));
-            SetCursorPos(box.L+(point&0xffff),box.T+(point>>16));
-            System.Threading.Thread.Sleep(120);
-            if(Math.Abs((box.B-box.T)*96-32*dpi)<=96)
+            // A maximized foreground window makes the compact Island slide away
+            // from the pointer. Follow the button until it accepts hit tests.
+            for(int i=0;i<30;i++) {
+                GetWindowRect(hwnd,out box);
+                int x=box.R-(int)(18*dpi/96),y=box.T+(int)(13*dpi/96);
+                SetCursorPos(x,y);
+                System.Threading.Thread.Sleep(45);
+                Point p=Cursor();
+                Rect settled;GetWindowRect(hwnd,out settled);
+                if(p.X!=x || p.Y!=y || settled.R!=box.R || WindowFromPoint(p)!=hwnd) continue;
+                int point=((p.Y-settled.T)<<16)|(p.X-settled.L);
                 PostMessageW(hwnd,0x0200,UIntPtr.Zero,new IntPtr(point));
-            PostMessageW(hwnd,0x0202,UIntPtr.Zero,new IntPtr(point));
+                PostMessageW(hwnd,0x0202,UIntPtr.Zero,new IntPtr(point));
+                return;
+            }
+            throw new Exception("Island cover button did not become interactive.");
         } finally { SetThreadDpiAwarenessContext(old); }
     }
     public static bool SquareCover(IntPtr hwnd) {
