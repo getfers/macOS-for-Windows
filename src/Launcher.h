@@ -3,6 +3,8 @@
 #include "Glass.h"
 #include <thread>
 #include <mutex>
+#include <condition_variable>
+#include "ShellPins.h"
 
 class Launcher {
     enum class Category {
@@ -13,13 +15,29 @@ class Launcher {
         Category category;
         ComPtr<ID2D1Bitmap1> bitmap;
     };
+    struct Home {
+        std::vector<ShellTile> pins,recent;
+    };
     struct Load {
+        std::condition_variable_any wake;
+        bool refresh{};
+        std::optional<Home> home;
         std::mutex lock;
         std::optional<std::vector<AppItem>> ready;
         std::vector<std::pair<size_t,std::shared_ptr<void>>> icons;
     };
     std::shared_ptr<Load> load_;
-    std::jthread worker_;
+    std::jthread worker_,homeWorker_;
+    bool home_{true},homeLoaded_{};
+    std::vector<AppItem> pinned_,recent_;
+    std::vector<std::wstring> details_;
+    std::vector<std::pair<AppItem,ULONGLONG>> opened_;
+    bool showingHome() const {return home_ && query_.empty();}
+    float recentTop() const;
+    size_t homeCapacity() const;
+    D2D1_RECT_F homeSlot(size_t slot,bool recent) const;
+    void drawHome();
+    void launchItem(AppItem);
     bool loaded_{};
     HWND window_{}, host_{}, previousForeground_{};
     Renderer& renderer_;
@@ -54,7 +72,7 @@ class Launcher {
     ComPtr<IDCompositionEffectGroup> effect_;
     static std::vector<AppItem> enumerate(std::stop_token);
     static Category classify(std::wstring metadata);
-    bool showingCategories() const {return categoryView_ && !category_ && query_.empty();}
+    bool showingCategories() const {return !home_ && categoryView_ && !category_ && query_.empty();}
     int categoryRows() const;
     size_t categoryCapacity() const;
     size_t pageCount() const;
@@ -88,6 +106,7 @@ public:
     bool categoryOpen() const {return visible() && category_.has_value();}
     void dismissOutside(POINT);
     void prepare();
+    void refreshHome();
     void backdrop();
     bool visible() const {return IsWindowVisible(window_)!=FALSE;}
     bool frame(double now);

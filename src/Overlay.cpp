@@ -27,7 +27,7 @@ void glassSlider(Renderer& gpu,D2D1_RECT_F bounds,float displayed,bool dragging,
     gpu.rounded(bounds,radius,D2D1::ColorF(1,1,1,dragging?.55f:.30f),true);
 }
 constexpr float pitch=50,pad=9,dockH=54,side=38,iconTop=6,statusWidth=251;
-constexpr float compactW=182,normalH=32,compactH=26,openW=338,openH=128,coverSide=280;
+constexpr float compactW=182,normalH=32,openW=338,openH=128,coverSide=280;
 constexpr float controlsTop=77, controlsHeight=46, buttonY=21, buttonRadius=18;
 constexpr std::array<float,3> buttonCenters{36,82,128};
 constexpr float volumeLeft=161,volumeRight=320,volumeTop=3,volumeBottom=39;
@@ -62,6 +62,7 @@ struct Overlay::AppMenu {
     ComPtr<IDCompositionTarget> target;
     ComPtr<IDCompositionVisual> root;
     GlassPanel pane;
+    PanelShadow shadow;
     Layer rows;
     Entry app;
     fs::path pinPath;
@@ -79,7 +80,7 @@ struct Overlay::AppMenu {
     }
     void dismiss(bool restore) {
         if(!open) return;
-        open=false;
+        open=false;shadow.hide();
         const bool focused=GetForegroundWindow()==hwnd;
         ShowWindow(hwnd,SW_HIDE);
         SendMessageW(dock.actions_.host,WM_EXITMENULOOP,TRUE,0);
@@ -103,6 +104,7 @@ struct Overlay::AppMenu {
         gpu.commit();
     }
     void backdrop() {
+        if(open) shadow.place(dock.gpu_,hwnd,px(14,dock.monitor_.dpi));
         if(open) dock.glass_.render(pane,hwnd,root.Get(),float(px(14,dock.monitor_.dpi)));
     }
     void show(POINT pt) {
@@ -265,8 +267,8 @@ void Overlay::position() {
     int x=b.left+(b.right-b.left-w)/2;
     int y=b.bottom-px(8,monitor_.dpi)-h;
     if(island()) {
-        if(compactMode_) x=std::min(x+int((b.right-b.left)*.09f),std::max(int(b.left),int(b.right-w)));
-        y=b.top+(compactMode_?1:px(6,monitor_.dpi));
+        x=std::clamp(x+px(shift_,monitor_.dpi),int(b.left),std::max(int(b.left),int(b.right-w)));
+        y=b.top+px(6,monitor_.dpi);
     }
     if(popup()) {
         x=std::clamp(int(anchor_?anchor_->right-w:b.right-w-16),int(b.left),std::max(int(b.left),int(b.right-w)));
@@ -303,6 +305,8 @@ void Overlay::fadeIn() {
 }
 void Overlay::backdrop() {
     if(appMenu_) appMenu_->backdrop();
+    if(isDock() && (dockMoving_ || dockHidden_)) shadow_.hide();
+    else shadow_.place(gpu_,hwnd_,px(glassRadius(),monitor_.dpi));
     if(IsWindowVisible(hwnd_)) glass_.render(pane_,hwnd_,root_.Get(),float(px(glassRadius(),monitor_.dpi)));
 }
 void Overlay::dock() {
@@ -357,7 +361,6 @@ void Overlay::dock() {
             else {
                 if(!launcherIcon_) launcherIcon_=gpu_.iconBitmap(static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
                     MAKEINTRESOURCEW(IDI_MACOS_FOR_WINDOWS),IMAGE_ICON,48,48,0)));
-                glassControl(gpu_,rect(0,0,iconSide,iconSide),11*iconSide/side);
                 if(launcherIcon_) gpu_.dc->DrawBitmap(launcherIcon_.Get(),rect(0,0,iconSide,iconSide));
             }
         });
@@ -387,17 +390,12 @@ void Overlay::visibility(HWND fg,bool launcherOpen) {
     }
     if(popup()) return;
     if(island()) {
-        const bool compact=!launcherOpen && maximizedAtTop(fg,monitor_) && isBrowserWindow(fg);
-        if(compactMode_!=compact) {
-            compactMode_=compact;
+        const bool avoid=!launcherOpen && maximizedAtTop(fg,monitor_);
+        if(avoidTabs_!=avoid) {
+            avoidTabs_=avoid;
             KillTimer(hwnd_,7);hoverPending_=false;
-            if(!islandOpen_ && !islandMoving_) {
-                inside_=false;
-                heightDip_=collapsedIslandHeight();
-                islandInput(compactMode_);
-            }
-            sizeIslandClip();position();region();
-            backdrop();islandContent();
+            if(!avoid && !islandOpen_) shiftTo(0);
+            if(!islandOpen_) {inside_=false;islandInput(avoid);islandContent();}
         }
         if(!IsWindowVisible(hwnd_)) ShowWindow(hwnd_,SW_SHOWNOACTIVATE);
     }
@@ -419,7 +417,8 @@ void Overlay::suspend(bool value) {
     if(island()) {
         KillTimer(hwnd_,6);KillTimer(hwnd_,7);hoverPending_=false;
         islandOpen_=islandMoving_=islandPinned_=cover_=coverTransition_=false;
-        islandInput(compactMode_);
+        shifting_=false;shift_=shiftGoal_=0;
+        islandInput(false);
         widthDip_=compactW;heightDip_=collapsedIslandHeight();
         sizeIslandClip();position();region();islandContent();
     }
@@ -466,18 +465,24 @@ void Overlay::pointer(POINT screen,bool keepDock,bool launcherOpen) {
         revealDock(!dockAutoHide_ || !dockCovered_ || keepDock || edgeReveal_);
         return;
     }
-    if(!island() || !compactInput() || !IsWindowVisible(hwnd_)) return;
-    POINT local=screen;
-    ScreenToClient(hwnd_,&local);
-    RECT client{};
-    GetClientRect(hwnd_,&client);
-    const bool hovered=!launcherOpen && PtInRect(&client,local);
-    if(inside_!=hovered) {inside_=hovered;islandContent();}
-    const float x=local.x*96.f/monitor_.dpi,y=local.y*96.f/monitor_.dpi;
-    islandInput(!hovered || !(coverButton(x,y) || playerButton(x,y)));
+    if(!island() || !compactIsland() || !IsWindowVisible(hwnd_)) return;
+    const auto& b=monitor_.bounds;
+    const float dx=(screen.x-(b.left+b.right)/2)*96.f/monitor_.dpi;
+    const float dy=(screen.y-b.top)*96.f/monitor_.dpi;
+    if(!avoidTabs_ || launcherOpen || !PtInRect(&b,screen) || dy>78) shiftTo(0);
+    else if(!shiftGoal_ && dy<62 && std::abs(dx)<compactW/2+28)
+        shiftTo(dx>0?-224.f:224.f);
+    // Let clicks reach the tabs during travel, then allow explicit player clicks.
+    islandInput(avoidTabs_ && (shifting_ || shiftGoal_==0));
+}
+void Overlay::shiftTo(float goal) {
+    if(shiftGoal_==goal) return;
+    shiftFrom_=shift_;shiftGoal_=goal;shiftEpoch_=frameTime();shifting_=true;
+    PostMessageW(actions_.host,msgRequestFrame,0,0);
 }
 void Overlay::revealDock(bool show) {
     if(dockHidden_==!show && (dockMoving_ || (IsWindowVisible(hwnd_)!=FALSE)==show)) return;
+    shadow_.hide();
     dockHidden_=!show;
     dockFrom_=dockOffset_;
     dockEpoch_=frameTime();
@@ -501,7 +506,7 @@ bool Overlay::dockFrame(double now) {
     }
     return dockMoving_;
 }
-float Overlay::collapsedIslandHeight() const {return compactMode_?compactH:normalH;}
+float Overlay::collapsedIslandHeight() const {return normalH;}
 bool Overlay::compactIsland() const {
     return !islandOpen_ && !islandMoving_;
 }
@@ -518,13 +523,11 @@ void Overlay::islandInput(bool passThrough) {
     islandPassThrough_=passThrough;
 }
 bool Overlay::coverButton(float x,float y) const {
-    return (cover_ || inside_) && x>=widthDip_-30 && x<widthDip_-6 && y>=2 && y<(compactInput()?24.f:28.f);
-}
-bool Overlay::playerButton(float x,float y) const {
-    return compactInput() && inside_ && x>=widthDip_-57 && x<widthDip_-33 && y>=2 && y<24;
+    return (cover_ || inside_) && x>=widthDip_-30 && x<widthDip_-6 && y>=2 && y<28.f;
 }
 void Overlay::expandIsland(bool open,bool cover) {
     if(islandOpen_==open && cover_==cover) return;
+    if(open) {shifting_=false;shiftGoal_=shift_;}
     KillTimer(hwnd_,7);hoverPending_=false;
     islandInput(false);
     if(open && inside_) {
@@ -545,6 +548,14 @@ bool Overlay::frame(double now) {
     if(suspended_) return false;
     if(isDock()) return dockFrame(now);
     if(volume()) return mixerFrame(now);
+    if(shifting_ && compactIsland()) {
+        const double t=(now-shiftEpoch_)/.26;
+        shift_=std::lerp(shiftFrom_,shiftGoal_,float(springProgress(t)));
+        shifting_=t<1;
+        position();backdrop();gpu_.commit();
+        islandInput(avoidTabs_ && (shifting_ || shiftGoal_==0));
+        return shifting_;
+    }
     if(!islandMoving_) return islandControlsFrame(now);
     double t=(now-islandEpoch_)/.22;
     const auto progress=float(springProgress(t));
@@ -552,7 +563,7 @@ bool Overlay::frame(double now) {
     heightDip_=std::lerp(islandFromH_,cover_?coverSide:islandOpen_?openH:collapsedIslandHeight(),progress);
     islandMoving_=t<1;
     sizeIslandClip();position();backdrop();islandContent();
-    if(compactIsland()) islandInput(compactMode_);
+    if(compactIsland()) islandInput(avoidTabs_ && !shiftGoal_);
     return islandControlsFrame(now) || islandMoving_;
 }
 void Overlay::showVolume() {
@@ -778,8 +789,8 @@ void Overlay::dockStatus() {
         gpu_.text(label,rect(43,0,82,dockH),13,ink,true);
         gpu_.text(L"\uE767",rect(87,0,110,dockH),16,ink,false,false,true);
         gpu_.text(temperature_?std::to_wstring(*temperature_)+L"°":L"—°",rect(130,0,157,dockH),12,ink);
-        if(bellHover_) glassControl(gpu_,rect(157,12,181,42),9);
-        gpu_.text(L"\uE7ED",rect(157,0,181,dockH),16,ink,false,true,true);
+        gpu_.text(L"\uE7ED",rect(157,0,181,dockH),bellHover_?18.f:16.f,
+                  bellHover_?color(1,1,1):ink,false,true,true);
         if(unread_) gpu_.rounded(rect(174,16,179,21),2.5f,color(.51f,.88f,1));
         gpu_.text(time_,rect(187,8,237,26),13,ink,true);
         gpu_.text(date_,rect(187,26,247,44),11,ink);
@@ -876,16 +887,26 @@ void Overlay::islandContent() {
     if (content_.visual) check(root_->RemoveVisual(content_.visual.Get()));
     auto white=color(.97f,.97f,.99f),muted=color(.65f,.67f,.71f);
     content_=gpu_.layer(px(widthDip_,monitor_.dpi),px(heightDip_,monitor_.dpi),monitor_.dpi,[&]{
+        auto drawCover=[&](D2D1_RECT_F box,float radius) {
+            const auto size=art_->GetSize();
+            const float scale=std::max((box.right-box.left)/size.width,(box.bottom-box.top)/size.height);
+            const float w=(box.right-box.left)/scale,h=(box.bottom-box.top)/scale;
+            const auto crop=rect((size.width-w)/2,(size.height-h)/2,(size.width+w)/2,(size.height+h)/2);
+            ComPtr<ID2D1Factory> factory;
+            gpu_.dc->GetFactory(&factory);
+            ComPtr<ID2D1RoundedRectangleGeometry> mask;
+            check(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(box,radius,radius),&mask));
+            gpu_.dc->PushLayer(D2D1::LayerParameters1(box,mask.Get()),nullptr);
+            gpu_.dc->DrawBitmap(art_.Get(),box,1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,crop);
+            gpu_.dc->PopLayer();
+            const float inset=48.f/monitor_.dpi;
+            gpu_.rounded({box.left+inset,box.top+inset,box.right-inset,box.bottom-inset},
+                         radius-inset,color(1,1,1,.30f),true);
+        };
         const bool showCover=(cover_ || (coverTransition_ && islandMoving_)) && heightDip_>=56;
         if(showCover) {
             if(art_) {
-                const auto size=art_->GetSize();
-                const float scale=std::max(widthDip_/size.width,heightDip_/size.height);
-                const float width=widthDip_/scale,height=heightDip_/scale;
-                const auto crop=rect((size.width-width)/2,(size.height-height)/2,
-                                     (size.width+width)/2,(size.height+height)/2);
-                gpu_.dc->DrawBitmap(art_.Get(),rect(0,0,widthDip_,heightDip_),1,
-                                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,crop);
+                drawCover(rect(1,1,widthDip_-1,heightDip_-1),glassRadius()-1);
             } else {
                 gpu_.rounded(rect(0,0,widthDip_,heightDip_),glassRadius(),color(.08f,.095f,.14f,.58f));
                 gpu_.text(L"♫",rect(14,32,widthDip_-14,heightDip_*.7f),46,white,false,true);
@@ -899,7 +920,7 @@ void Overlay::islandContent() {
                 else gpu_.text(L"♫",badge,15,white,true,true);
             }
         } else if(controlsVisible()) {
-            if(art_) gpu_.dc->DrawBitmap(art_.Get(),rect(18,16,66,64));
+            if(art_) drawCover(rect(18,16,66,64),10);
             else {gpu_.rounded(rect(18,16,66,64),10,color(.16f,.16f,.19f));gpu_.text(L"♫",rect(33,16,64,64),21,white);}
             gpu_.text(media_.title.empty()?(media_.session?L"Медиаплеер":L"Нет воспроизведения"):media_.title,
                       rect(79,13,widthDip_-54,42),17,white,true);
@@ -907,18 +928,13 @@ void Overlay::islandContent() {
         } else {
             gpu_.text(L"♫",rect(17,0,38,collapsedIslandHeight()),14,white);
             gpu_.text(time_,rect(45,0,92,collapsedIslandHeight()),13,white,true);
-            if(!inside_ || !compactMode_) gpu_.text(power_,rect(106,0,150,collapsedIslandHeight()),11,muted);
+            gpu_.text(power_,rect(106,0,150,collapsedIslandHeight()),11,muted);
             if(!inside_ && !cover_) gpu_.text(L"•••",rect(154,0,174,collapsedIslandHeight()),11,white);
         }
         if(inside_ || cover_) {
-            const auto button=rect(widthDip_-30,compactInput()?2.f:4.f,widthDip_-6,compactInput()?24.f:28.f);
+            const auto button=rect(widthDip_-30,4.f,widthDip_-6,28.f);
             gpu_.rounded(button,8,color(.13f,.16f,.23f,.58f));
             glassControl(gpu_,button,8);
-            if(compactInput()) {
-                const auto player=rect(widthDip_-57,2,widthDip_-33,24);
-                glassControl(gpu_,player,8);
-                gpu_.text(L"♫",player,13,white,true,true);
-            }
             const float cx=widthDip_-18,cy=(button.top+button.bottom)/2;
             const float corner=cover_?2.5f:5.f,tip=cover_?6.f:1.f;
             gpu_.brush->SetColor(white);
@@ -1070,10 +1086,7 @@ void Overlay::click(float x,float y) {
             KillTimer(hwnd_,6);
             islandPinned_=!cover_;
             expandIsland(!cover_,!cover_);
-        } else if(playerButton(x,y)) {
-            islandPinned_=true;
-            expandIsland(true);
-        } else if(cover_ || compactInput()) return;
+        } else if(cover_) return;
         else if(controlsVisible() && y>=controlsTop) {
             if(int button=islandButton(x,y);button>=0 && media_.session) actions_.media(playbackCommands[button]);
         } else {
@@ -1241,12 +1254,7 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
     if(isDock()) y-=heightDip_*dockOffset_;
     switch(msg) {
     case WM_NCHITTEST:
-        if(island() && compactInput()) {
-            POINT point{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
-            ScreenToClient(hwnd_,&point);
-            const float dx=point.x*96.f/monitor_.dpi,dy=point.y*96.f/monitor_.dpi;
-            if(islandPassThrough_ || !(coverButton(dx,dy) || playerButton(dx,dy))) return HTTRANSPARENT;
-        }
+        if(island() && islandPassThrough_) return HTTRANSPARENT;
         if(dockViewport_ && dockOffset_>0) {
             POINT point{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
             ScreenToClient(hwnd_,&point);
@@ -1254,12 +1262,13 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
             return glassHitTest(hwnd_,MAKELPARAM(GET_X_LPARAM(l),GET_Y_LPARAM(l)-px(heightDip_*dockOffset_,monitor_.dpi)),glassRadius());
         }
         return glassHitTest(hwnd_,l,glassRadius());
+    case WM_SHOWWINDOW:if(!w) shadow_.hide();break;
     case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
     case WM_ERASEBKGND:return 1;
     case WM_DPICHANGED:PostMessageW(actions_.host,msgDisplays,0,0);return 0;
     case WM_SIZE:if(widthDip_>0) region();return 0;
     case WM_MOUSEMOVE: {
-        if(island() && compactInput()) return 0;
+        if(island() && islandPassThrough_) return 0;
         if(islandControls_.dragging) {updateIslandVolume(x);return 0;}
         if(dragging_) {moveSlider(x);return 0;}
         if(!inside_) {
@@ -1273,7 +1282,7 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
             if(bellHover_!=bell) {bellHover_=bell;dockStatus();}
             hover(x,y);
         } else if(island()) {
-            const bool delay=!compactMode_ && !islandOpen_ && !coverButton(x,y);
+            const bool delay=!avoidTabs_ && !islandOpen_ && !coverButton(x,y);
             if(delay && !hoverPending_) hoverPending_=SetTimer(hwnd_,7,180,nullptr)!=0;
             else if(!delay && hoverPending_) {KillTimer(hwnd_,7);hoverPending_=false;}
             if(controlsVisible()) {
@@ -1284,7 +1293,7 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
         return 0;
     }
     case WM_MOUSELEAVE:
-        if(island() && compactInput()) return 0;
+        if(island() && islandPassThrough_) return 0;
         inside_=false;
         if(isDock()) {
             if(bellHover_) {bellHover_=false;dockStatus();}
@@ -1303,7 +1312,7 @@ LRESULT Overlay::message(UINT msg,WPARAM w,LPARAM l) {
         if(w==5 && volume()) {KillTimer(hwnd_,5);ShowWindow(hwnd_,SW_HIDE);mixer_.clear();}
         if(w==7 && island()) {
             KillTimer(hwnd_,7);hoverPending_=false;
-            if(!compactMode_ && inside_ && !islandOpen_) expandIsland(true);
+            if(!avoidTabs_ && inside_ && !islandOpen_) expandIsland(true);
         }
         if(w==6 && island()) {
             KillTimer(hwnd_,6);

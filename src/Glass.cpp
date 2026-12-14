@@ -52,7 +52,10 @@ float4 lens(float4 pixel : SV_Position) : SV_Target {
     float2 ray=p+bend*refracted.xy*(32.*depth/max(.2,-refracted.z));
     float3 frost=soft(horizontal,ray,float2(0,1),false);
     float3 sharp=desktop.SampleLevel(linearClamp,uv(ray),0).rgb;
-    float3 color=lerp(lerp(sharp,frost,frostAmount),1,.06);
+    float3 base=lerp(sharp,frost,frostAmount);
+    float light=dot(base,float3(.2126,.7152,.0722));
+    float tint=lerp(.18,.62,smoothstep(.15,.83,light));
+    float3 color=lerp(base,float3(18,20,26)/255.,tint);
     return float4(color,1);
 }
 )hlsl";
@@ -72,6 +75,48 @@ bool excludeFromCapture(HWND window) {
     constexpr COLORREF noBorder=0xFFFFFFFE;
     DwmSetWindowAttribute(window,DWMWA_BORDER_COLOR,&noBorder,sizeof(noBorder));
     return SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE)!=FALSE;
+}
+
+PanelShadow::~PanelShadow() {
+    target_.Reset();
+    if(window_) DestroyWindow(window_);
+}
+void PanelShadow::hide() {
+    if(window_ && IsWindowVisible(window_)) ShowWindow(window_,SW_HIDE);
+}
+void PanelShadow::place(Renderer& gpu,HWND panel,int radius) {
+    RECT bounds{};
+    if(!IsWindowVisible(panel) || !GetWindowRect(panel,&bounds)) {hide();return;}
+    const int w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+    if(w<2 || h<2) return;
+    if(!window_) {
+        window_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_TOOLWINDOW|
+            WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP,L"STATIC",L"",WS_POPUP,
+            0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!window_) return;
+        excludeFromCapture(window_);
+        SetLayeredWindowAttributes(window_,0,255,LWA_ALPHA);
+        check(gpu.comp->CreateTargetForHwnd(window_,TRUE,&target_));
+    }
+    const int pad=px(10,GetDpiForWindow(panel));
+    const int width=w+2*pad,height=h+2*pad;
+    if(width!=width_ || height!=height_ || radius!=radius_) {
+        layer_=gpu.layer(width,height,96,[&]{
+            for(int i=0;i<pad;++i) {
+                const float spread=float(i),a=1.f-spread/pad;
+                const float start=pad-spread;
+                gpu.rounded({start,start,width-start,height-start},radius+spread,
+                            D2D1::ColorF(0,0,0,.68f*a/pad));
+            }
+        });
+        check(target_->SetRoot(layer_.visual.Get()));
+        width_=width;height_=height;radius_=radius;
+    }
+    const int x=bounds.left-pad,y=bounds.top-pad+pad/4;
+    RECT old{};
+    if(!IsWindowVisible(window_) || !GetWindowRect(window_,&old) || old.left!=x || old.top!=y ||
+       old.right!=x+width || old.bottom!=y+height || GetWindow(panel,GW_HWNDNEXT)!=window_)
+        SetWindowPos(window_,panel,x,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW|SWP_NOOWNERZORDER);
 }
 
 Glass::Glass(Renderer& gpu):gpu_(gpu) {
@@ -251,9 +296,9 @@ void Glass::render(GlassPanel& panel,HWND window,IDCompositionVisual* root,float
             gpu_.brush->SetColor(D2D1::ColorF(.10f,.13f,.19f,.86f));
             gpu_.dc->FillGeometry(mask.Get(),gpu_.brush.Get());
         }
-        constexpr float rim=1.2f;
+        constexpr float rim=1.f;
         if(radius==0) {
-            gpu_.brush->SetColor(D2D1::ColorF(.045f,.06f,.095f,.52f));
+            gpu_.brush->SetColor(D2D1::ColorF(.045f,.06f,.095f,.34f));
             gpu_.dc->FillRectangle(bounds,gpu_.brush.Get());
             return;
         }
@@ -264,7 +309,8 @@ void Glass::render(GlassPanel& panel,HWND window,IDCompositionVisual* root,float
         ComPtr<ID2D1LinearGradientBrush> shine;
         check(gpu_.dc->CreateGradientStopCollection(stops,ARRAYSIZE(stops),&colors));
         check(gpu_.dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0,0},{float(w),0}),colors.Get(),&shine));
-        gpu_.dc->DrawRoundedRectangle(D2D1::RoundedRect({rim/2,rim/2,w-rim/2,h-rim/2},radius-rim/2,radius-rim/2),shine.Get(),rim);
+        gpu_.rounded({.5f,.5f,w-.5f,h-.5f},radius-.5f,D2D1::ColorF(.015f,.02f,.04f,.63f),true);
+        gpu_.dc->DrawRoundedRectangle(D2D1::RoundedRect({1.5f,1.5f,w-1.5f,h-1.5f},radius-1.5f,radius-1.5f),shine.Get(),rim);
     });
 }
 

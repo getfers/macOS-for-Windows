@@ -4,6 +4,19 @@
 
 bool excludeFromCapture(HWND);
 
+// The glass window clips its contents. A separate input-transparent visual
+// gives the penumbra room outside that clip without changing hit targets.
+class PanelShadow {
+    HWND window_{};
+    ComPtr<IDCompositionTarget> target_;
+    Layer layer_;
+    int width_{},height_{},radius_{};
+public:
+    ~PanelShadow();
+    void place(Renderer&,HWND,int);
+    void hide();
+};
+
 struct GlassPanel {
     RECT bounds{};
     uint64_t generation{};

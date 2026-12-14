@@ -42,12 +42,17 @@ std::shared_ptr<const std::vector<BYTE>> artwork(const streams::IRandomAccessStr
     if (!ref) return {};
     auto stream = result(ref.OpenReadAsync());
     auto size = stream.Size();
-    if (!size || size > 4 * 1024 * 1024) return {};
+    if (!size || size > MAXDWORD) return {};
     streams::DataReader reader(stream.GetInputStreamAt(0));
-    auto count = result(reader.LoadAsync(static_cast<uint32_t>(size)));
-    if (!count) return {};
-    auto bytes = std::make_shared<std::vector<BYTE>>(count);
-    reader.ReadBytes(*bytes);
+    auto bytes=std::make_shared<std::vector<BYTE>>();
+    while(bytes->size()<size) {
+        const auto start=bytes->size();
+        const auto chunk=uint32_t(std::min<uint64_t>(size-start,1024*1024));
+        const auto count=result(reader.LoadAsync(chunk));
+        if(!count) return {};
+        bytes->resize(start+count);
+        reader.ReadBytes(winrt::array_view<uint8_t>(bytes->data()+start,bytes->data()+start+count));
+    }
     return bytes;
 }
 int endpointVolume(MediaCommand cmd,int desired) {

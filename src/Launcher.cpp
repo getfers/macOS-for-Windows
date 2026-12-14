@@ -57,6 +57,37 @@ Launcher::Category Launcher::classify(std::wstring metadata) {
 }
 Launcher::Launcher(Renderer& renderer,Glass& glass,HWND host)
     : load_(std::make_shared<Load>()),host_(host),renderer_(renderer),glass_(glass) {
+    homeWorker_=std::jthread([load=load_,host](std::stop_token stop){
+        if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE))) return;
+        struct Apartment {~Apartment(){CoUninitialize();}} apartment;
+        Home cache;
+        fs::file_time_type stamp{};
+        const auto readIcons=[&](auto& tiles) {
+            for(auto& tile:tiles) {
+                if(stop.stop_requested()) return;
+                if(auto icon=Renderer::loadShellIcon(tile.path))
+                    tile.icon={icon,[](void* h){DestroyIcon(static_cast<HICON>(h));}};
+            }
+        };
+        while(!stop.stop_requested()) {
+            try {
+                const auto next=startLayoutStamp();
+                if(cache.pins.empty() || next!=stamp) {
+                    auto pins=startPins(stop);
+                    readIcons(pins);
+                    cache.pins=std::move(pins);stamp=next;
+                }
+                cache.recent=recommendations(stop);
+                readIcons(cache.recent);
+            } catch(const std::exception&) {}
+            if(stop.stop_requested()) return;
+            std::unique_lock lock(load->lock);
+            load->home=cache;
+            PostMessageW(host,msgLauncherReady,0,0);
+            load->wake.wait(lock,stop,[&]{return load->refresh;});
+            load->refresh=false;
+        }
+    });
     worker_=std::jthread([load=load_,host](std::stop_token stop){
         if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE))) return;
         struct Apartment {~Apartment(){CoUninitialize();}} apartment;
@@ -202,8 +233,13 @@ std::vector<Launcher::AppItem> Launcher::enumerate(std::stop_token stop) {
     });
     return items;
 }
+void Launcher::refreshHome() {
+    std::lock_guard lock(load_->lock);
+    load_->refresh=true;load_->wake.notify_one();
+}
 void Launcher::prepare() {
     bool redraw=false;
+    std::optional<Home> home;
     std::vector<std::pair<size_t,std::shared_ptr<void>>> icons;
     {
         std::lock_guard lock(load_->lock);
@@ -214,7 +250,29 @@ void Launcher::prepare() {
             for(size_t i=0;i<items_.size();++i) groups_[size_t(items_[i].category)].push_back(i);
             loaded_=redraw=true;
         }
-        icons.swap(load_->icons);
+        icons.swap(load_->icons);home.swap(load_->home);
+    }
+    if(home) {
+        auto convert=[&](const ShellTile& tile) {
+            AppItem app{tile.name,tile.path,fold(tile.name),{}, {},{},Category::other,{}};
+            if(tile.icon) app.bitmap=renderer_.iconBitmap(CopyIcon(static_cast<HICON>(tile.icon.get())));
+            return app;
+        };
+        pinned_.clear();recent_.clear();details_.clear();
+        for(const auto& item:home->pins) pinned_.push_back(convert(item));
+        for(const auto& [app,tick]:opened_) {
+            if(GetTickCount64()-tick>3600000) continue;
+            recent_.push_back(app);
+            details_.push_back(L"Недавно открыто · Пуск");
+        }
+        for(const auto& item:home->recent) {
+            if(recent_.size()>=6) break;
+            if(std::any_of(recent_.begin(),recent_.end(),[&](const auto& app){return samePath(app.path,item.path);}))
+                continue;
+            recent_.push_back(convert(item));
+            details_.push_back(item.detail);
+        }
+        homeLoaded_=true;redraw=redraw || showingHome();
     }
     const auto capacity=appCapacity();
     const auto start=visible_.begin()+std::min(page_*capacity,visible_.size());
@@ -243,6 +301,8 @@ void Launcher::toggle(const Monitor& monitor) {
         check(target_->SetRoot(root_.Get()));
     }
     closing_=false;
+    home_=true;categoryView_=true;
+    if(homeLoaded_) refreshHome();
     query_.clear();launchError_.clear();category_.reset();page_=0;
     KillTimer(window_,1);searchActive_=searchMoving_=caret_=false;searchLevel_=0;
     place(monitor);
@@ -310,12 +370,80 @@ D2D1_RECT_F Launcher::appSlot(size_t slot) const {
     const float half=std::min(step*.45f,64.f),halfHeight=std::min(height*.47f,52.f);
     return rect(cx-half,cy-halfHeight,cx+half,cy+halfHeight);
 }
+float Launcher::recentTop() const {
+    // Leave room for the visible Dock, including its hover animation.
+    const float h=std::max(248.f,height_-gridTop_-100.f);
+    return gridTop_+h*.61f;
+}
+size_t Launcher::homeCapacity() const {
+    const auto columns=std::clamp(int(width_/110),1,6);
+    const int rows=std::clamp(int((recentTop()-gridTop_-42)/85),1,3);
+    return size_t(rows*columns);
+}
+D2D1_RECT_F Launcher::homeSlot(size_t slot,bool recent) const {
+    const float width=std::min(width_,1160.f);
+    const int columns=recent?std::clamp(int(width/260),1,3):std::clamp(int(width_/110),1,6);
+    const float pitch=width/columns;
+    const float cx=width_/2-width/2+(float(slot%columns)+.5f)*pitch;
+    const float top=recent?recentTop()+38:gridTop_+38;
+    const int rows=recent?(6+columns-1)/columns:int(homeCapacity()/columns);
+    const float bottom=recent?height_-92:recentTop()-10;
+    const float step=std::max(1.f,(bottom-top)/rows);
+    const float cy=top+(float(slot/columns)+.5f)*step;
+    const float half=recent?std::max(1.f,pitch/2-6):std::min(76.f,pitch*.45f);
+    const float dy=std::min(recent?36.f:60.f,step*.45f);
+    return rect(cx-half,cy-dy,cx+half,cy+dy);
+}
+void Launcher::drawHome() {
+    const float left=(width_-std::min(width_,1160.f))/2;
+    const auto heading=[&](const wchar_t* text,float top) {
+        renderer_.text(text,rect(left+6,top,width_-left,top+30),21,ink,true);
+    };
+    heading(L"Закреплённые",gridTop_);
+    heading(L"Рекомендуемые",recentTop());
+    const size_t count=homeCapacity();
+    if(pinned_.empty()) renderer_.text(homeLoaded_?L"Нет закреплённых приложений":L"Загрузка закреплений…",
+        rect(left,gridTop_+45,width_-left,recentTop()-10),15,ink,false,true);
+    for(size_t n=0;n<count && page_*count+n<pinned_.size();++n) {
+        const auto& item=pinned_[page_*count+n];
+        const auto b=homeSlot(n,false);
+        const float cx=(b.left+b.right)/2;
+        const float side=std::clamp(std::min(b.right-b.left-8,b.bottom-b.top-26),12.f,64.f);
+        const float y=(b.top+b.bottom-side-24)/2;
+        drawIcon(item,rect(cx-side/2,y,cx+side/2,y+side));
+        auto name=item.name;
+        if(name.size()>19) name=name.substr(0,18)+L"…";
+        renderer_.text(name,rect(b.left,y+side+4,b.right,y+side+24),14,ink,false,true);
+    }
+    if(recent_.empty()) renderer_.text(homeLoaded_?L"Пока нет недавних элементов":L"Загрузка…",
+        rect(left,recentTop()+42,width_-left,recentTop()+84),15,ink,false,true);
+    for(size_t i=0;i<recent_.size();++i) {
+        const auto b=homeSlot(i,true);
+        const float cy=(b.top+b.bottom)/2;
+        const float side=std::clamp(b.bottom-b.top-12,12.f,42.f);
+        glassTile(renderer_,b,std::min(17.f,(b.bottom-b.top)*.4f),.10f);
+        drawIcon(recent_[i],rect(b.left+12,cy-side/2,b.left+12+side,cy+side/2));
+        const float x=b.left+side+24;
+        const bool detail=b.bottom-b.top>=40;
+        renderer_.text(recent_[i].name,rect(x,detail?cy-20:b.top,b.right-10,detail?cy+2:b.bottom),14,ink,true);
+        if(detail) renderer_.text(details_[i],rect(x,cy+2,b.right-10,cy+20),12,
+                                  D2D1::ColorF(.82f,.86f,.94f));
+    }
+}
 size_t Launcher::pageCount() const {
+    if(showingHome()) {
+        const auto count=homeCapacity();
+        return std::max<size_t>(1,(pinned_.size()+count-1)/count);
+    }
     const auto capacity=showingCategories()?categoryCapacity():appCapacity();
     const size_t total=showingCategories()?groups_.size():visible_.size();
     return capacity?std::max(size_t(1),(total+capacity-1)/capacity):1;
 }
 D2D1_RECT_F Launcher::viewButton() const {
+    if(showingHome()) {
+        const float right=(width_+std::min(width_,1160.f))/2-6;
+        return rect(right-96,gridTop_,right,gridTop_+30);
+    }
     return rect(width_-129,46,width_,76);
 }
 D2D1_RECT_F Launcher::searchField() const {
@@ -334,6 +462,7 @@ D2D1_RECT_F Launcher::categoryCell(size_t slot) const {
     return rect(cx-half,y,cx+half,y+height);
 }
 D2D1_RECT_F Launcher::backButton() const {
+    if(!category_) return rect(0,46,90,76);
     return rect(0,gridTop_,90,gridTop_+27);
 }
 void Launcher::drawIcon(const AppItem& app,D2D1_RECT_F bounds) {
@@ -374,6 +503,7 @@ void Launcher::openCategory(Category category) {
     draw();
 }
 void Launcher::goBack() {
+    if(!category_) home_=true;
     category_.reset();
     query_.clear();
     page_=0;
@@ -397,7 +527,11 @@ void Launcher::draw() {
     renderer_.paint(panel_,size.cx,size.cy,layoutDpi_,[&]{
         const auto view=viewButton();
         glassTile(renderer_,view,13.5f);
-        renderer_.text(categoryView_?L"Вид: Категория":L"Вид: Список",view,12,ink,true,true);
+        renderer_.text(showingHome()?L"Все  ›":categoryView_?L"Вид: Категория":L"Вид: Список",view,13,ink,true,true);
+        if(!home_ && !category_) {
+            glassTile(renderer_,backButton(),13);
+            renderer_.text(L"‹  Назад",backButton(),13,ink,true,true);
+        }
         if(category_) {
             const auto back=backButton();
             glassTile(renderer_,back,13);
@@ -405,7 +539,8 @@ void Launcher::draw() {
             renderer_.text(query_.empty()?categoryNames[size_t(*category_)]:L"Результаты поиска",
                            rect(width_*.25f,back.top,width_*.75f,back.bottom),17,ink,true,true);
         }
-        if(showingCategories() && loaded_) drawCategories();
+        if(showingHome()) drawHome();
+        else if(showingCategories() && loaded_) drawCategories();
         else {
             const float captionSize=14.f;
             for(size_t n=0;n<capacity && page_*capacity+n<visible_.size();++n) {
@@ -432,7 +567,8 @@ void Launcher::draw() {
         if(!launchError_.empty()) renderer_.text(launchError_,rect(26,height_-28,width_-100,height_-4),13,ink);
         if(pageCount()>1) {
             auto pages=std::to_wstring(page_+1)+L" / "+std::to_wstring(pageCount());
-            renderer_.text(pages,rect(width_/2-45,gridBottom_,width_/2+45,height_-3),13,ink,false,true);
+            const float top=showingHome()?height_-90:gridBottom_;
+            renderer_.text(pages,rect(width_/2-45,top,width_/2+45,top+20),13,ink,false,true);
         }
     });
     check(panel_.visual->SetOffsetX(float(offsetX_)));
@@ -529,7 +665,9 @@ void Launcher::close() {
 }
 void Launcher::launch(size_t index) {
     if(index>=visible_.size()) return;
-    const auto& item=items_[visible_[index]];
+    launchItem(items_[visible_[index]]);
+}
+void Launcher::launchItem(AppItem item) {
     auto execute=[&](const std::wstring& path) {
         if(path.empty()) return false;
         SHELLEXECUTEINFOW cmd{sizeof(cmd)};
@@ -553,7 +691,16 @@ void Launcher::launch(size_t index) {
         const auto appPath=L"shell:AppsFolder\\"+item.appId;
         if(appPath!=item.path) opened=execute(appPath);
     }
-    if(opened) hide();
+    if(opened) {
+        const auto extension=fs::path(item.path).extension();
+        if(samePath(extension,L".lnk") || samePath(extension,L".exe") || storeGameUrl(item.path) ||
+           item.path.starts_with(L"shell:AppsFolder") || !item.appId.empty()) {
+            std::erase_if(opened_,[&](const auto& record){return samePath(record.first.path,item.path);});
+            opened_.insert(opened_.begin(),{item,GetTickCount64()});
+            if(opened_.size()>2) opened_.pop_back();
+        }
+        hide();
+    }
     else {launchError_=L"Не удалось открыть «"+item.name+L"»";draw();}
 }
 LRESULT CALLBACK Launcher::proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
@@ -579,7 +726,7 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
         return 0;
     case WM_DPICHANGED:PostMessageW(host_,msgDisplays,0,0);return 0;
     case WM_KEYDOWN:
-        if(w==VK_ESCAPE) {if(category_) goBack();else close();}
+        if(w==VK_ESCAPE) {if(!home_) goBack();else close();}
         if(w==VK_RETURN && searchActive_ && !query_.empty()) launch(page_*appCapacity());
         if(w==VK_NEXT || w==VK_PRIOR) {if(w==VK_NEXT) ++page_;else if(page_) --page_;draw();}
         return 0;
@@ -620,10 +767,19 @@ LRESULT Launcher::message(UINT msg,WPARAM w,LPARAM l) {
         if(contains(searchField(),x,y)) return 0;
         launchError_.clear();
         if(contains(viewButton(),x,y)) {
-            categoryView_=!categoryView_;
+            if(showingHome()) {home_=false;categoryView_=true;}
+            else {home_=false;categoryView_=!categoryView_;}
             category_.reset();page_=0;draw();return 0;
         }
-        if(category_ && contains(backButton(),x,y)) {
+        if(showingHome()) {
+            const size_t count=homeCapacity();
+            for(size_t n=0;n<count && page_*count+n<pinned_.size();++n)
+                if(contains(homeSlot(n,false),x,y)) {launchItem(pinned_[page_*count+n]);return 0;}
+            for(size_t n=0;n<recent_.size();++n)
+                if(contains(homeSlot(n,true),x,y)) {launchItem(recent_[n]);return 0;}
+            close();return 0;
+        }
+        if(!home_ && contains(backButton(),x,y)) {
             goBack();return 0;
         } else if(showingCategories()) {
             const auto capacity=categoryCapacity();

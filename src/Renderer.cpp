@@ -113,14 +113,16 @@ ComPtr<ID2D1Bitmap1> Renderer::bitmap(IWICBitmapSource* source,UINT limit) {
         ComPtr<IWICBitmapScaler> scaler;
         check(wic_->CreateBitmapScaler(&scaler));
         const double ratio = double(limit)/std::max(w,h);
-        check(scaler->Initialize(source,std::max(1u,UINT(w*ratio)),std::max(1u,UINT(h*ratio)),WICBitmapInterpolationModeFant));
+        check(scaler->Initialize(source,std::max(1u,UINT(w*ratio)),std::max(1u,UINT(h*ratio)),WICBitmapInterpolationModeHighQualityCubic));
         check(scaler.As(&sample));
     }
     ComPtr<IWICFormatConverter> convert;
     check(wic_->CreateFormatConverter(&convert));
     check(convert->Initialize(sample.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom));
     ComPtr<ID2D1Bitmap1> out;
-    check(dc->CreateBitmapFromWicBitmap(convert.Get(),nullptr,&out));
+    const auto properties=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
+    check(dc->CreateBitmapFromWicBitmap(convert.Get(),&properties,&out));
     return out;
 }
 ComPtr<ID2D1Bitmap1> Renderer::artwork(const std::vector<BYTE>& data) {
@@ -132,7 +134,7 @@ ComPtr<ID2D1Bitmap1> Renderer::artwork(const std::vector<BYTE>& data) {
     check(stream->InitializeFromMemory(const_cast<BYTE*>(data.data()),static_cast<DWORD>(data.size())));
     check(wic_->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder));
     check(decoder->GetFrame(0,&frame));
-    return bitmap(frame.Get(),640);
+    return bitmap(frame.Get(),dc->GetMaximumBitmapSize());
 }
 namespace {
 std::wstring iconKey(const Entry& e) {

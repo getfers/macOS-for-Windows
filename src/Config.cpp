@@ -1,4 +1,6 @@
 #include "Config.h"
+#include "ShellPins.h"
+#include <propkey.h>
 #include <nlohmann/json.hpp>
 #include <fstream>
 using Json = nlohmann::json;
@@ -17,8 +19,20 @@ std::optional<fs::path> launchPath(fs::path p) {
         ComPtr<IPersistFile> persist;
         wchar_t target[32768]{};
         if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
-            FAILED(link.As(&persist)) || FAILED(persist->Load(p.c_str(), STGM_READ)) ||
-            FAILED(link->GetPath(target, ARRAYSIZE(target), nullptr, SLGP_RAWPATH))) return {};
+            FAILED(link.As(&persist)) || FAILED(persist->Load(p.c_str(), STGM_READ))) return {};
+        if(FAILED(link->GetPath(target,ARRAYSIZE(target),nullptr,SLGP_RAWPATH)) || !*target) {
+            PIDLIST_ABSOLUTE id{};
+            if(FAILED(link->GetIDList(&id)) || !id) return {};
+            ComPtr<IShellItem2> item;
+            auto hr=SHCreateItemFromIDList(id,IID_PPV_ARGS(&item));
+            CoTaskMemFree(id);
+            PWSTR app{};
+            if(FAILED(hr) || FAILED(item->GetString(PKEY_AppUserModel_ID,&app))) return {};
+            fs::path result(std::wstring(appsFolder)+app);
+            CoTaskMemFree(app);
+            if(!pinnedAppId(result).empty()) return result;
+            return {};
+        }
         wchar_t expanded[32768]{};
         auto n = ExpandEnvironmentStringsW(target, expanded, ARRAYSIZE(expanded));
         if (!n || n > ARRAYSIZE(expanded)) return {};
@@ -41,9 +55,7 @@ Config Config::load() {
     Config v;
     const auto path = directory() / L"config.json";
     if (!fs::exists(path)) {
-        wchar_t dir[MAX_PATH]{};
-        GetWindowsDirectoryW(dir, MAX_PATH);
-        v.pins.push_back(fs::path(dir) / L"explorer.exe");
+        v.pins=taskbarPins();
         v.save();
         return v;
     }
@@ -65,13 +77,18 @@ Config Config::load() {
             std::none_of(v.pins.begin(), v.pins.end(), [&](const auto& q){ return samePath(q,file); }))
             v.pins.push_back(file);
     }
+    wchar_t windows[MAX_PATH]{};
+    GetWindowsDirectoryW(windows,MAX_PATH);
+    const bool legacy=v.pins.size()==1 && samePath(v.pins.front(),fs::path(windows)/L"explorer.exe");
+    v.followTaskbar=!data.contains("pinned") || data.value("followTaskbar",legacy);
+    if(v.followTaskbar) v.pins=taskbarPins();
     return v;
 }
 
 void Config::save() const {
     const auto dir = directory();
     fs::create_directories(dir);
-    Json j{{"pinned", Json::array()},{"dockAutoHide",dockAutoHide}};
+    Json j{{"pinned", Json::array()},{"dockAutoHide",dockAutoHide},{"followTaskbar",followTaskbar}};
     j["weather"]=weather?Json{{"latitude",weather->latitude},{"longitude",weather->longitude}}:Json(nullptr);
     for (const auto& p : pins) {
         auto utf = p.u8string();

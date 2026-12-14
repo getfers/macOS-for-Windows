@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(macOS-for-Windows VERSION 1.0.16 LANGUAGES CXX)
+project(macOS-for-Windows VERSION 1.0.17 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Configure on Windows with MSVC.")
 endif()
@@ -15,7 +15,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/app.ico)
 configure_file(src/Version.rc.in Version.rc @ONLY)
 add_executable(macOS-for-Windows WIN32
   src/main.cpp src/MonitorManager.cpp src/TaskbarController.cpp src/WindowTracker.cpp
-  src/Renderer.cpp src/Overlay.cpp src/Launcher.cpp src/InstalledApps.cpp src/Media.cpp src/Config.cpp
+  src/Renderer.cpp src/Overlay.cpp src/Launcher.cpp src/InstalledApps.cpp src/Media.cpp src/Config.cpp src/ShellPins.cpp
   src/WindowAnimator.cpp src/Glass.cpp src/Weather.cpp src/TrayOverflow.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/Version.rc")
 set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/Version.rc" PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico")

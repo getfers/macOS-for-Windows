@@ -17,11 +17,16 @@ class Overlay {
     Renderer& gpu_;
     Glass& glass_;
     GlassPanel pane_;
+    PanelShadow shadow_;
     Actions actions_;
     Monitor monitor_;
     OverlayKind kind_;
     bool inside_{}, islandOpen_{}, islandPinned_{};
-    bool cover_{}, coverTransition_{}, islandPassThrough_{}, compactMode_{}, hoverPending_{};
+    bool cover_{}, coverTransition_{}, islandPassThrough_{}, avoidTabs_{}, hoverPending_{};
+    float shift_{}, shiftFrom_{}, shiftGoal_{};
+    double shiftEpoch_{};
+    bool shifting_{};
+    void shiftTo(float);
     float islandFromW_{}, islandFromH_{};
     double islandEpoch_{};
     bool islandMoving_{};
@@ -105,9 +110,7 @@ class Overlay {
     bool islandControlsFrame(double now);
     bool controlsVisible() const {return islandOpen_ && !cover_ && !islandMoving_;}
     bool coverButton(float x,float y) const;
-    bool playerButton(float x,float y) const;
     bool compactIsland() const;
-    bool compactInput() const {return compactMode_ && compactIsland();}
     float collapsedIslandHeight() const;
     void islandInput(bool passThrough);
     float dockControl(float x) const;

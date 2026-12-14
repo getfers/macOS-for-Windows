@@ -6,6 +6,7 @@
 #include "TaskbarController.h"
 #include "Resource.h"
 #include "InstalledApps.h"
+#include "ShellPins.h"
 #include <dbt.h>
 #include <powersetting.h>
 #include <cstdlib>
@@ -148,8 +149,14 @@ class App {
         if (add && pos==next.pins.end()) next.pins.push_back(p);
         else if (!add && pos!=next.pins.end()) next.pins.erase(pos);
         else return;
+        next.followTaskbar=false;
         try {next.save();config_=std::move(next);PostMessageW(h_,msgWindows,0,0);}
-        catch (...) {MessageBoxW(h_,L"Не удалось сохранить config.json.",L"macOS-for-Windows",MB_ICONERROR);}
+        catch (...) {MessageBoxW(h_,L"Не удалось сохранить config.json.",L"macOS-for-Windows",MB_ICONERROR);return;}
+        try {
+            if(mirrorTaskbarPin(p,add)) return;
+        } catch(const std::exception&) {}
+        MessageBoxW(h_,L"Изменение сохранено в Dock. Windows не разрешила изменить системное закрепление.",
+                    L"Закрепление приложения",MB_OK|MB_ICONINFORMATION);
     }
     bool launcherOpen() const {return launcher_ && launcher_->visible();}
     bool fullScreenOnActiveMonitor(HWND fg) const {
@@ -390,6 +397,7 @@ class App {
                 catch (...) {MessageBoxW(h_,L"Проверьте синтаксис и типы полей в config.json.",L"Ошибка загрузки настроек",MB_ICONERROR);return 0;}
                 ++weatherRequest_;weather_.reset();
                 windows();screens(true);refreshWeather();
+                if(launcher_) launcher_->refreshHome();
             }
             watchOutsideClicks();return 0;
         case msgLauncherReady:if(launcher_) launcher_->prepare();return 0;
@@ -535,6 +543,8 @@ int requestExit() {
     return WaitForSingleObject(process.value,15000)==WAIT_OBJECT_0?0:2;
 }
 int selfTest() {
+    if(!validTaskband({0,6,0,0,0,4,0,1,2,0,0,255}) || validTaskband({0,5,0,0,0,5,0,1,0,0}) ||
+       validTaskband({0,9,0,0,0,0,0})) return 5;
     const auto module=GetModuleHandleW(nullptr);
     for(int size:{16,32,48,256}) {
         const auto icon=static_cast<HICON>(LoadImageW(module,MAKEINTRESOURCEW(IDI_MACOS_FOR_WINDOWS),

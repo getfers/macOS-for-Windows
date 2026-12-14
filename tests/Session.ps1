@@ -232,11 +232,22 @@ public static class ShellSnapshot {
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
             return GetWindowRect(hwnd,out box) && GetMonitorInfoW(MonitorFromWindow(hwnd,0),ref info) &&
-                   (Math.Abs((box.B-box.T)*96-26*GetDpiForWindow(hwnd))<=96 &&
-                    box.T==info.Bounds.T+1 && box.L+box.R>info.Bounds.L+info.Bounds.R ||
+                   (Math.Abs((box.R-box.L)*96-182*GetDpiForWindow(hwnd))<=96 &&
                     Math.Abs((box.B-box.T)*96-32*GetDpiForWindow(hwnd))<=96 &&
                     Math.Abs((box.T-info.Bounds.T)*96-6*GetDpiForWindow(hwnd))<=96 &&
                     Math.Abs((box.L+box.R)-(info.Bounds.L+info.Bounds.R))<=2);
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+    public static void NavigateLauncher(IntPtr h,bool all) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;GetWindowRect(h,out r);
+            double dpi=GetDpiForWindow(h)/96.0,w=(r.R-r.L)/dpi,hgt=(r.B-r.T)/dpi;
+            double x=all?(w+Math.Min(w*.88,1160))/2-54:w*.06+45;
+            double y=all?Math.Max(86,hgt*.09)+15:61;
+            var point=new IntPtr(((int)(y*dpi)<<16)|(int)(x*dpi));
+            PostMessageW(h,0x0201,(UIntPtr)1,point);
+            PostMessageW(h,0x0202,UIntPtr.Zero,point);
         } finally { SetThreadDpiAwarenessContext(old); }
     }
     public static void ClickLauncherBackground(IntPtr hwnd) {
@@ -248,13 +259,7 @@ public static class ShellSnapshot {
         try {
             Rect box;GetWindowRect(h,out box);
             uint dpi=GetDpiForWindow(h);
-            bool compact=Math.Abs((box.B-box.T)*96-26*dpi)<=96;
-            int x=compact?box.R-box.L-(int)(45*dpi/96):(int)(50*dpi/96);
-            int point=((int)(13*dpi/96)<<16)|x;
-            if(compact) {
-                SetCursorPos(box.L+x,box.T+(point>>16));
-                System.Threading.Thread.Sleep(120);
-            }
+            int point=((int)(13*dpi/96)<<16)|(int)(50*dpi/96);
             PostMessageW(h,0x0202,UIntPtr.Zero,new IntPtr(point));
         } finally { SetThreadDpiAwarenessContext(old); }
     }
@@ -309,7 +314,7 @@ foreach ($mode in 'graceful','forced') {
         Wait-Until { !(@([ShellSnapshot]::Bars()) -match ' True$') } 'Explorer reveal was not suppressed.'
         $compact = [ShellSnapshot]::WindowWidth($island)
         if ($compact -lt 100 -or ![ShellSnapshot]::CollapsedIsland($island)) {
-            throw 'Collapsed Island does not use either supported top-edge layout.'
+            throw 'Expected a centered 182 by 32 DIP Island.'
         }
         [ShellSnapshot]::OpenPlayer($island)
         Wait-Until { [ShellSnapshot]::WindowWidth($island) -ge 1.8*$compact } 'The music controls button did not open the Island.'
@@ -333,6 +338,12 @@ foreach ($mode in 'graceful','forced') {
             throw 'Launcher does not cover the active display or its glass window settings differ.'
         }
         Wait-Until { [ShellSnapshot]::GetForegroundWindow() -eq [ShellSnapshot]::Launcher() } 'Launcher did not gain keyboard focus.'
+        $launcherHome=[ShellSnapshot]::Launcher()
+        foreach ($all in $true,$false,$true,$false) {
+            [ShellSnapshot]::NavigateLauncher($launcherHome,$all)
+            Start-Sleep -Milliseconds 250
+            if([ShellSnapshot]::Launcher() -ne $launcherHome) {throw 'All apps or Back dismissed the launcher.'}
+        }
         if([ShellSnapshot]::MoveCursor($false)) {
             $openLauncher = [ShellSnapshot]::Launcher()
             Wait-Until {

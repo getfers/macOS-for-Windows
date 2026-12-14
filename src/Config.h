@@ -4,7 +4,7 @@
 struct Config {
     std::vector<fs::path> pins;
     std::optional<WeatherLocation> weather;
-    bool dockAutoHide{true};
+    bool dockAutoHide{true},followTaskbar{true};
     static fs::path directory();
     static Config load();
     void save() const;
